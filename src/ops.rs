@@ -1,8 +1,11 @@
 //! Chip operations (detect, read, write, erase, blank check, verify,
-//! status register) run on a background thread.
+//! status register) run on a background thread. Operations on a chip start
+//! with a connection check, and a backup is taken before a chip is changed.
 
 use crate::ch341::{Ch341, I2cSpeed, PinStep, UsbAccess};
 use crate::chipdb::{Chip, Family, PageMode};
+use crate::sfdp;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
@@ -35,7 +38,8 @@ pub enum Job {
 #[derive(Clone, Debug)]
 pub enum Outcome {
     Nothing,
-    Detected { id: Vec<u8>, i2c: Vec<u8> },
+    /// `sfdp` is what the chip reports about itself, when it does.
+    Detected { id: Vec<u8>, i2c: Vec<u8>, sfdp: Option<sfdp::Info> },
     Data(Vec<u8>),
     Status(Vec<u8>),
 }
@@ -56,6 +60,10 @@ pub struct Context {
     pub usb_access: UsbAccess,
     /// Address pins A2..A0 of an I2C memory (0..7).
     pub i2c_pins: u8,
+    /// Check that the chip answers reliably before working on it.
+    pub contact_check: bool,
+    /// Where to save a copy of the chip before erasing or writing it.
+    pub backup_dir: Option<PathBuf>,
 }
 
 impl Context {
@@ -95,6 +103,7 @@ fn execute(dev: &Ch341, job: Job, cx: &Context) -> Result<Outcome> {
     match job {
         Job::Detect => detect(dev, cx),
         Job::Read(chip) => {
+            contact_check(dev, &chip, cx)?;
             let data = read_chip(dev, &chip, cx)?;
             cx.log(format!("Read {} bytes.", data.len()));
             Ok(Outcome::Data(data))
@@ -102,6 +111,8 @@ fn execute(dev: &Ch341, job: Job, cx: &Context) -> Result<Outcome> {
         Job::Write { chip, data, steps } => {
             let mut data = data;
             data.resize(chip.size as usize, 0xFF);
+            contact_check(dev, &chip, cx)?;
+            backup(dev, &chip, cx)?;
             if steps.unprotect && chip.family.is_spi() {
                 unprotect(dev, &chip, cx)?;
             }
@@ -120,16 +131,20 @@ fn execute(dev: &Ch341, job: Job, cx: &Context) -> Result<Outcome> {
             Ok(Outcome::Nothing)
         }
         Job::Erase(chip) => {
+            contact_check(dev, &chip, cx)?;
+            backup(dev, &chip, cx)?;
             erase(dev, &chip, cx)?;
             Ok(Outcome::Nothing)
         }
         Job::BlankCheck(chip) => {
+            contact_check(dev, &chip, cx)?;
             blank_check(dev, &chip, cx)?;
             Ok(Outcome::Nothing)
         }
         Job::Verify { chip, data } => {
             let mut data = data;
             data.resize(chip.size as usize, 0xFF);
+            contact_check(dev, &chip, cx)?;
             verify(dev, &chip, &data, cx)?;
             Ok(Outcome::Nothing)
         }
@@ -154,6 +169,7 @@ fn execute(dev: &Ch341, job: Job, cx: &Context) -> Result<Outcome> {
             Ok(Outcome::Status(s))
         }
         Job::Unprotect(chip) => {
+            contact_check(dev, &chip, cx)?;
             unprotect(dev, &chip, cx)?;
             Ok(Outcome::Nothing)
         }
@@ -162,11 +178,22 @@ fn execute(dev: &Ch341, job: Job, cx: &Context) -> Result<Outcome> {
 
 // ================================================================ detect
 
-fn detect(dev: &Ch341, cx: &Context) -> Result<Outcome> {
-    dev.spi_begin()?;
-    let mut id = dev.spi_transfer(&[0x9F], 3)?;
+/// An SPI chip's answer to the ID commands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SpiId {
+    bytes: Vec<u8>,
+    /// True when the standard three-byte ID command answered, which is the
+    /// form of ID the chip list holds.
+    standard: bool,
+}
+
+/// Ask an SPI chip for its ID, trying the older commands when the standard
+/// one gets no answer. `None` means nothing answered. The bus must be open.
+fn read_spi_id(dev: &Ch341) -> Result<Option<SpiId>> {
     let invalid = |v: &[u8]| v.iter().all(|&b| b == 0xFF) || v.iter().all(|&b| b == 0x00);
-    if invalid(&id) {
+    let mut id = dev.spi_transfer(&[0x9F], 3)?;
+    let standard = !invalid(&id);
+    if !standard {
         id = dev.spi_transfer(&[0x90, 0, 0, 0], 2)?;
         if invalid(&id) {
             id = dev.spi_transfer(&[0xAB, 0, 0, 0], 2)?;
@@ -178,9 +205,33 @@ fn detect(dev: &Ch341, cx: &Context) -> Result<Outcome> {
             }
         }
     }
+    Ok(if invalid(&id) { None } else { Some(SpiId { bytes: id, standard }) })
+}
+
+/// Read the chip's own description. It is read twice and only trusted when
+/// both readings agree. The bus must be open.
+fn read_self_description(dev: &Ch341, cx: &Context) -> Result<Option<sfdp::Info>> {
+    let read = || sfdp::read_parameters(|addr, len| dev.spi_transfer(&sfdp::read_command(addr), len));
+    let first = read()?;
+    if first.is_some() && read()? != first {
+        cx.log("Warning: the chip described itself differently on two readings, so that description is ignored. Check the connection.");
+        return Ok(None);
+    }
+    Ok(first)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02X}")).collect()
+}
+
+fn detect(dev: &Ch341, cx: &Context) -> Result<Outcome> {
+    dev.spi_begin()?;
+    let found = read_spi_id(dev)?;
+    let sfdp = if found.is_some() { read_self_description(dev, cx)? } else { None };
     dev.spi_end()?;
+    let mut id = found.map(|f| f.bytes).unwrap_or_default();
     let mut i2c = Vec::new();
-    if invalid(&id) {
+    if id.is_empty() {
         id.clear();
         cx.log("No SPI flash answered. Looking for I2C memory...");
         for a in 0x50..=0x57u8 {
@@ -189,9 +240,97 @@ fn detect(dev: &Ch341, cx: &Context) -> Result<Outcome> {
             }
         }
     } else {
-        cx.log(format!("Chip ID: {}", id.iter().map(|b| format!("{b:02X}")).collect::<String>()));
+        cx.log(format!("Chip ID: {}", hex(&id)));
     }
-    Ok(Outcome::Detected { id, i2c })
+    Ok(Outcome::Detected { id, i2c, sfdp })
+}
+
+// ================================================================ safety checks
+
+/// How many times the ID is read during a connection check.
+const CONTACT_ID_READS: usize = 5;
+/// Bytes read twice at each sample position during a connection check.
+const CONTACT_SAMPLE: u64 = 256;
+
+/// Positions sampled by the connection check: start, middle and end of the
+/// part of the chip reachable with a three-byte address.
+fn contact_sample_offsets(size: u64) -> Vec<u64> {
+    let reach = size.min(1 << 24);
+    if reach <= CONTACT_SAMPLE {
+        return vec![0];
+    }
+    let last = reach - CONTACT_SAMPLE;
+    let mut v = vec![0, (reach / 2).min(last), last];
+    v.dedup();
+    v
+}
+
+/// Make sure an SPI flash chip answers the same way every time before any
+/// work is done on it. A loose clip or bad contact shows up as answers that
+/// change between readings.
+fn contact_check(dev: &Ch341, chip: &Chip, cx: &Context) -> Result<()> {
+    if !cx.contact_check || chip.family != Family::SpiNor {
+        return Ok(());
+    }
+    const ADVICE: &str = "Reseat the clip or socket, check pin 1, and try again.";
+    dev.spi_begin()?;
+    let r: Result<()> = (|| {
+        let first = read_spi_id(dev)?;
+        for _ in 1..CONTACT_ID_READS {
+            if read_spi_id(dev)? != first {
+                return Err(format!("Connection check failed: the chip gave a different ID each time it was asked. {ADVICE}"));
+            }
+        }
+        match (&first, &chip.id) {
+            (None, Some(_)) => return Err(format!("Connection check failed: the chip did not answer. {ADVICE}")),
+            (None, None) => {}
+            (Some(found), Some(expected)) if found.standard && !expected.is_empty() => {
+                let n = expected.len().min(found.bytes.len());
+                if found.bytes[..n] != expected[..n] {
+                    cx.log(format!(
+                        "Warning: the chip answers with ID {} but {} (ID {}) is selected. Use Detect to make sure the right chip is chosen.",
+                        hex(&found.bytes),
+                        chip.display_name(),
+                        hex(expected)
+                    ));
+                }
+            }
+            _ => {}
+        }
+        for offset in contact_sample_offsets(chip.size) {
+            let mut cmd = vec![0x03];
+            cmd.extend(addr_bytes(offset, 3));
+            let len = CONTACT_SAMPLE.min(chip.size) as usize;
+            let a = dev.spi_transfer(&cmd, len)?;
+            let b = dev.spi_transfer(&cmd, len)?;
+            if a != b {
+                return Err(format!("Connection check failed: the same part of the chip read back differently twice. {ADVICE}"));
+            }
+        }
+        Ok(())
+    })();
+    let _ = dev.spi_end();
+    r?;
+    cx.log("Connection check passed.");
+    Ok(())
+}
+
+/// Save a copy of the chip before it is changed. Any failure stops the
+/// operation, so the chip is never changed without the copy it was promised.
+fn backup(dev: &Ch341, chip: &Chip, cx: &Context) -> Result<()> {
+    let Some(dir) = &cx.backup_dir else { return Ok(()) };
+    cx.log("Backing up the chip before changing it...");
+    let data = read_chip(dev, chip, cx).map_err(|e| format!("The backup could not be read, so the chip was left untouched. {e}"))?;
+    if data.iter().all(|&b| b == 0xFF) {
+        cx.log("The chip is empty, so there is nothing to back up.");
+        return Ok(());
+    }
+    match crate::backup::store(dir, chip.display_name(), &data, std::time::SystemTime::now()) {
+        Ok(crate::backup::Stored::New(path)) => cx.log(format!("Backup saved to {}", path.display())),
+        Ok(crate::backup::Stored::AlreadySaved(path)) => cx.log(format!("The chip's contents are already backed up in {}", path.display())),
+        Err(e) => return Err(format!("The backup could not be saved, so the chip was left untouched: {e}")),
+    }
+    Ok(())
 }
 
 // ================================================================ dispatch
@@ -772,4 +911,21 @@ fn mw_erase(dev: &Ch341, chip: &Chip, cx: &Context) -> Result<()> {
     r?;
     cx.log("Erase complete.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contact_samples_stay_inside_the_chip() {
+        assert_eq!(contact_sample_offsets(128), [0]);
+        assert_eq!(contact_sample_offsets(256), [0]);
+        assert_eq!(contact_sample_offsets(8 << 20), [0, 4 << 20, (8 << 20) - 256]);
+        // larger chips are sampled within reach of a three-byte address
+        assert_eq!(contact_sample_offsets(32 << 20), [0, 8 << 20, (16 << 20) - 256]);
+        for size in [300u64, 512, 4096, 1 << 20] {
+            assert!(contact_sample_offsets(size).iter().all(|o| o + CONTACT_SAMPLE <= size));
+        }
+    }
 }

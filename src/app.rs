@@ -187,11 +187,11 @@ impl App {
         let c = &self.db.chips[i];
         let size = c.size as usize;
         let msg = format!(
-            "Selected {} ({}, {}, {} V){}",
+            "Selected {} ({}, {}, voltage {}){}",
             c.display_name(),
             c.family.label(),
             c.size_text(),
-            c.vcc,
+            c.vcc_text(),
             if c.supported() { "" } else { " - not yet supported" }
         );
         self.settings.last_chip = Some(c.name.clone());
@@ -220,6 +220,8 @@ impl App {
             i2c_speed: I2cSpeed::ALL[self.settings.i2c_speed as usize & 3],
             i2c_pins: self.i2c_pins,
             usb_access: UsbAccess::from_code(self.settings.usb_access),
+            contact_check: self.settings.contact_check,
+            backup_dir: if self.settings.auto_backup { platform::backup_dir() } else { None },
         };
         self.log(LogKind::Info, format!("{} started.", kind.label()));
         std::thread::spawn(move || ops::run(job, cx));
@@ -267,13 +269,35 @@ impl App {
                 self.hex.goto(0);
             }
             Outcome::Status(s) => self.dialogs.sreg = Some(s),
-            Outcome::Detected { id, i2c } => {
+            Outcome::Detected { id, i2c, sfdp } => {
                 if !id.is_empty() {
                     let hex: String = id.iter().map(|b| format!("{b:02X}")).collect();
                     self.detected_id = Some(hex.clone());
-                    let matches = self.db.find_by_id(&id);
+                    let mut matches = self.db.find_by_id(&id);
+                    // A chip found by an earlier Detect is replaced below, not offered as a match.
+                    matches.retain(|&i| !self.db.chips[i].name.starts_with("Unlisted "));
+                    if let Some(info) = sfdp {
+                        let page = if info.page_reported { format!("{}-byte pages", info.page) } else { "no page size given".to_string() };
+                        self.log(LogKind::Info, format!("The chip describes itself: {}, {page}.", chipdb::human_size(info.size)));
+                        // When the chip states its size, prefer the list entries that agree with it.
+                        let agreeing: Vec<usize> = matches.iter().copied().filter(|&i| self.db.chips[i].size == info.size).collect();
+                        if !agreeing.is_empty() {
+                            matches = agreeing;
+                        } else if !matches.is_empty() {
+                            self.log(LogKind::Warn, format!("The chip list gives a different size for ID {hex} than the chip reports. Check the choice against the chip's marking."));
+                        }
+                    }
                     match matches.len() {
-                        0 => self.log(LogKind::Warn, format!("ID {hex} is not in the chip list. Pick the chip manually with Search.")),
+                        0 => match sfdp {
+                            Some(info) => {
+                                let brand = self.db.maker_name(id[0]).unwrap_or_else(|| "Unknown".into());
+                                let chip = chipdb::Chip::self_described(&id, info.size, info.page, brand);
+                                let i = self.db.add_or_replace(chip);
+                                self.log(LogKind::Good, format!("ID {hex} is not in the chip list, so the size and page size the chip reports are used."));
+                                self.select_chip(i);
+                            }
+                            None => self.log(LogKind::Warn, format!("ID {hex} is not in the chip list and the chip does not describe itself. Pick the chip manually with Search.")),
+                        },
                         1 => self.select_chip(matches[0]),
                         n => {
                             self.log(LogKind::Info, format!("ID {hex} matches {n} chips. Choose one."));
@@ -419,6 +443,19 @@ impl App {
         }
     }
 
+    /// Put the newest automatic backup into the buffer, ready to be written back.
+    fn load_latest_backup(&mut self) {
+        match platform::backup_dir().and_then(|dir| crate::backup::latest(&dir)) {
+            Some(path) => {
+                self.open_file(path.clone());
+                if self.file_name.as_ref() == Some(&path) {
+                    self.log(LogKind::Info, "The latest backup is in the buffer. Select the chip it came from and press Write to restore it.");
+                }
+            }
+            None => self.log(LogKind::Warn, "There are no backups yet. One is saved each time a chip is about to be written or erased."),
+        }
+    }
+
     fn open_file(&mut self, path: PathBuf) {
         match crate::fileio::load(&path) {
             Ok(mut data) => {
@@ -528,6 +565,22 @@ impl App {
                     }
                 });
                 ui.separator();
+                if ui.button("Load latest backup").clicked() {
+                    self.load_latest_backup();
+                    ui.close();
+                }
+                if ui.button("Open backup folder").clicked() {
+                    match platform::backup_dir() {
+                        Some(dir) => {
+                            if let Err(e) = platform::open_folder(&dir) {
+                                self.log(LogKind::Error, e);
+                            }
+                        }
+                        None => self.log(LogKind::Error, "No backup folder is available on this system."),
+                    }
+                    ui.close();
+                }
+                ui.separator();
                 if ui.button("Exit").clicked() {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }
@@ -615,6 +668,8 @@ impl App {
                 }
             });
             ui.menu_button("Options", |ui| {
+                ui.checkbox(&mut self.settings.contact_check, "Check the connection before each operation");
+                ui.checkbox(&mut self.settings.auto_backup, "Back up the chip before writing or erasing");
                 ui.checkbox(&mut self.settings.skip_ff, "Skip empty (FF) pages when writing");
                 ui.menu_button("I2C bus speed", |ui| {
                     for (i, s) in I2cSpeed::ALL.iter().enumerate() {
@@ -762,7 +817,7 @@ impl App {
                     row(ui, "Maker", c.brand.clone());
                     row(ui, "Size", if c.size >= 1024 { format!("{} ({} bytes)", c.size_text(), c.size) } else { c.size_text() });
                     row(ui, "Page", c.page_text());
-                    row(ui, "Voltage", format!("{} V", c.vcc));
+                    row(ui, "Voltage", c.vcc_text());
                     if c.id.is_some() {
                         row(ui, "ID", c.id_text());
                     }
@@ -830,6 +885,7 @@ impl App {
 
         let mut s = self.settings.clone();
         self.card(ui, "WRITE STEPS", |ui| {
+            ui.checkbox(&mut s.auto_backup, "Back up the chip first").on_hover_text("Before a write or an erase, the chip is read and saved to the backup folder.");
             ui.checkbox(&mut s.write_unprotect, "Remove protection first");
             ui.checkbox(&mut s.write_erase, "Erase before writing");
             ui.checkbox(&mut s.write_blank, "Blank check after erase");
@@ -1049,9 +1105,18 @@ impl App {
 
         if let Some(c) = self.confirm {
             let chip = self.chip().map(|c| c.display_name().to_string()).unwrap_or_default();
+            let backup_note = if self.settings.auto_backup { " The chip is read and backed up first." } else { "" };
             let (title, text, go) = match c {
-                Confirm::Write => ("Write chip", format!("Write the buffer to {chip}? The chosen write steps will run (erase, write, verify...)."), "Write"),
-                Confirm::Erase => ("Erase chip", format!("Erase all data on {chip}? This cannot be undone."), "Erase"),
+                Confirm::Write => ("Write chip", format!("Write the buffer to {chip}? The chosen write steps will run (erase, write, verify...).{backup_note}"), "Write"),
+                Confirm::Erase => (
+                    "Erase chip",
+                    if self.settings.auto_backup {
+                        format!("Erase all data on {chip}?{backup_note}")
+                    } else {
+                        format!("Erase all data on {chip}? This cannot be undone.")
+                    },
+                    "Erase",
+                ),
                 Confirm::Unprotect => ("Remove protection", format!("Clear the protection bits of {chip}?"), "Remove"),
             };
             let mut close = false;
@@ -1356,7 +1421,7 @@ impl App {
                         p.text(egui::pos2(x + 170.0, y), egui::Align2::LEFT_CENTER, &c.brand, f.clone(), col);
                         p.text(egui::pos2(x + 290.0, y), egui::Align2::LEFT_CENTER, c.family.label(), f.clone(), col);
                         p.text(egui::pos2(x + 440.0, y), egui::Align2::LEFT_CENTER, c.size_text(), f.clone(), col);
-                        p.text(egui::pos2(x + 520.0, y), egui::Align2::LEFT_CENTER, format!("{} V", c.vcc), f.clone(), col);
+                        p.text(egui::pos2(x + 520.0, y), egui::Align2::LEFT_CENTER, c.vcc_text(), f.clone(), col);
                         if !c.supported() {
                             p.text(egui::pos2(rect.right() - 6.0, y), egui::Align2::RIGHT_CENTER, "not yet supported", egui::FontId::proportional(11.5), WARN.gamma_multiply(0.8));
                         }

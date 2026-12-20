@@ -240,6 +240,10 @@ pub struct Settings {
     pub write_erase: bool,
     pub write_blank: bool,
     pub write_verify: bool,
+    /// Check that the chip answers reliably before each operation.
+    pub contact_check: bool,
+    /// Save a copy of the chip before erasing or writing it.
+    pub auto_backup: bool,
 }
 
 impl Default for Settings {
@@ -259,6 +263,8 @@ impl Default for Settings {
             write_erase: true,
             write_blank: false,
             write_verify: true,
+            contact_check: true,
+            auto_backup: true,
         }
     }
 }
@@ -270,6 +276,24 @@ fn settings_file(folder: &str) -> Option<PathBuf> {
 
 fn settings_path() -> Option<PathBuf> {
     settings_file("BurnishChipFlash")
+}
+
+/// Folder where automatic chip backups are kept.
+pub fn backup_dir() -> Option<PathBuf> {
+    Some(settings_path()?.parent()?.join("backups"))
+}
+
+/// Show a folder in the system's file manager.
+pub fn open_folder(dir: &std::path::Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
+    let program = if cfg!(windows) {
+        "explorer"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    std::process::Command::new(program).arg(dir).spawn().map(|_| ()).map_err(|e| format!("Cannot open {}: {e}", dir.display()))
 }
 
 /// Settings saved under the program's earlier name, read once so nothing
@@ -303,6 +327,8 @@ impl Settings {
                 "write_erase" => s.write_erase = b,
                 "write_blank" => s.write_blank = b,
                 "write_verify" => s.write_verify = b,
+                "contact_check" => s.contact_check = b,
+                "auto_backup" => s.auto_backup = b,
                 _ => {}
             }
         }
@@ -323,6 +349,7 @@ impl Settings {
         t += &format!("usb_access={}
 ", self.usb_access);
         t += &format!("write_unprotect={}\nwrite_erase={}\nwrite_blank={}\nwrite_verify={}\n", f(self.write_unprotect), f(self.write_erase), f(self.write_blank), f(self.write_verify));
+        t += &format!("contact_check={}\nauto_backup={}\n", f(self.contact_check), f(self.auto_backup));
         if self.keep_history {
             for r in &self.recent {
                 t += &format!("recent={}\n", r.display());

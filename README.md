@@ -20,12 +20,39 @@ microcontrollers) are shown in search results but marked "not yet supported".
 ## Features
 
 - Detect an SPI flash chip by its ID, or pick one from the searchable chip list
+- Works with SPI flash chips that are missing from the chip list, by reading
+  the size and page size the chip reports about itself (SFDP)
+- Connection check before every operation on SPI flash, to catch a loose clip
+  before it causes a bad read or write
+- Automatic backup of the chip before every write or erase
 - Read, write, erase, blank-check and verify
 - Hex editor with find, fill and go-to
 - Opens binary and Intel HEX files; saves either format
 - Status register view and write for SPI flash
 - Wiring help for the selected chip
 - Light and dark themes
+
+## Safety features
+
+**Connection check.** Before an operation on an SPI flash chip, the program
+asks for the chip's ID five times and reads three short samples twice each.
+If any answer changes between readings, it stops and asks you to reseat the
+clip. It also warns when the chip's ID does not match the selected chip. Turn
+it off under **Options** if a chip needs it.
+
+**Automatic backup.** Before a write or an erase, the chip is read and saved
+to the backup folder, named after the chip and the time (UTC). If the backup
+cannot be read or saved, the chip is left untouched. Empty chips and contents
+that are already backed up are not saved again. **File → Load latest backup**
+puts the newest backup in the buffer so it can be written back, and
+**File → Open backup folder** shows them all. Reading the chip first makes a
+write take longer; untick **Back up the chip first** to skip it.
+
+**Unlisted chips.** When Detect finds an SPI flash chip whose ID is not in the
+chip list, the program reads the chip's own parameter table and uses the size
+and page size it reports. The chip then appears as "Unlisted" followed by its
+ID. The supply voltage is not part of that table, so check the chip's
+datasheet.
 
 ## Chip list
 

@@ -154,6 +154,36 @@ impl Chip {
     pub fn size_text(&self) -> String {
         human_size(self.size)
     }
+
+    /// Supply voltage for display; chips that describe themselves do not state it.
+    pub fn vcc_text(&self) -> String {
+        if self.vcc.is_empty() {
+            "not reported".into()
+        } else {
+            format!("{} V", self.vcc)
+        }
+    }
+
+    /// An SPI flash chip that is missing from the chip list, built from the
+    /// size and page size the chip reports about itself.
+    pub fn self_described(id: &[u8], size: u64, page: u32, brand: String) -> Chip {
+        let id_text: String = id.iter().map(|b| format!("{b:02X}")).collect();
+        Chip {
+            family: Family::SpiNor,
+            brand,
+            name: format!("Unlisted {id_text}"),
+            size,
+            page: PageMode::Bytes(page),
+            id: Some(id.to_vec()),
+            vcc: String::new(),
+            dies: 1,
+            adapter: None,
+            comment: Some("Not in the chip list: size and page size were read from the chip itself.".into()),
+            addr_type: None,
+            addr_bits: None,
+            block_erase_kb: None,
+        }
+    }
 }
 
 pub fn human_size(size: u64) -> String {
@@ -204,6 +234,34 @@ impl ChipDb {
             })
             .map(|(i, _)| i)
             .collect()
+    }
+
+    /// The maker most often listed for SPI flash IDs starting with `maker_id`.
+    pub fn maker_name(&self, maker_id: u8) -> Option<String> {
+        let mut counts: Vec<(&str, usize)> = Vec::new();
+        for c in &self.chips {
+            if c.family == Family::SpiNor && c.id.as_ref().and_then(|id| id.first()) == Some(&maker_id) {
+                match counts.iter_mut().find(|(b, _)| *b == c.brand) {
+                    Some(entry) => entry.1 += 1,
+                    None => counts.push((&c.brand, 1)),
+                }
+            }
+        }
+        counts.into_iter().max_by_key(|&(_, n)| n).map(|(b, _)| b.to_string())
+    }
+
+    /// Add a chip, replacing an earlier one with the same name. Returns its index.
+    pub fn add_or_replace(&mut self, chip: Chip) -> usize {
+        match self.chips.iter().position(|c| c.name == chip.name && c.family == chip.family) {
+            Some(i) => {
+                self.chips[i] = chip;
+                i
+            }
+            None => {
+                self.chips.push(chip);
+                self.chips.len() - 1
+            }
+        }
     }
 
     /// Search by name. `*` matches any run of characters; a trailing
@@ -486,5 +544,21 @@ mod tests {
         let hits = db.search("p25q64");
         assert!(hits.iter().any(|&i| db.chips[i].name == "P25Q64H" && db.chips[i].supported()));
         assert!(db.find_by_id(&[0x85, 0x60, 0x17]).iter().any(|&i| db.chips[i].name == "P25Q64H"));
+    }
+
+    #[test]
+    fn self_described_chip_is_added_once_and_usable() {
+        let mut db = ChipDb::builtin();
+        assert_eq!(db.maker_name(0x85).as_deref(), Some("PUYA"));
+        assert_eq!(db.maker_name(0x02), None);
+        let before = db.chips.len();
+        let chip = Chip::self_described(&[0x85, 0x60, 0x17], 8 << 20, 256, "PUYA".into());
+        let i = db.add_or_replace(chip.clone());
+        assert_eq!(db.add_or_replace(chip), i);
+        assert_eq!(db.chips.len(), before + 1);
+        let c = &db.chips[i];
+        assert!(c.supported());
+        assert_eq!((c.display_name(), c.size, c.page_bytes()), ("Unlisted 856017", 8 << 20, 256));
+        assert_eq!(c.vcc_text(), "not reported");
     }
 }

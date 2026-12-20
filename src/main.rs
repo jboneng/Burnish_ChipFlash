@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod backup;
 mod ch341;
 mod chipdb;
 mod codec;
@@ -9,6 +10,7 @@ mod hexview;
 mod icons;
 mod ops;
 mod platform;
+mod sfdp;
 
 use eframe::egui;
 use std::path::PathBuf;
