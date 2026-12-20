@@ -30,7 +30,24 @@ enum LogKind {
 enum Tab {
     Memory,
     Map,
+    Bus,
     Wiring,
+}
+
+/// State of the bus console tab.
+#[derive(Default)]
+struct Console {
+    input: String,
+    lines: Vec<crate::bus::Line>,
+    /// Commands that were run, oldest first.
+    history: Vec<String>,
+    /// Position in `history` while stepping through it with the arrow keys.
+    recall: Option<usize>,
+    /// Bytes of the most recent reply, for "Reply to buffer".
+    reply: Option<Vec<u8>>,
+    /// The typed command now running, shown in the transcript if it could not be sent at all.
+    sending: Option<String>,
+    focus: bool,
 }
 
 /// The firmware map of the buffer, with the fingerprint of the data it was made from.
@@ -92,6 +109,7 @@ enum JobKind {
     Verify,
     Status,
     Unprotect,
+    Bus,
 }
 
 impl JobKind {
@@ -105,6 +123,7 @@ impl JobKind {
             JobKind::Verify => "Verify",
             JobKind::Status => "Status register",
             JobKind::Unprotect => "Unprotect",
+            JobKind::Bus => "Bus command",
         }
     }
 }
@@ -120,6 +139,8 @@ enum FileAction {
     Open,
     Save,
     ChipList,
+    ScriptOpen,
+    ScriptSave,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -172,6 +193,7 @@ pub struct App {
     last_probe: Option<Instant>,
     tab: Tab,
     fwmap: Option<MapState>,
+    console: Console,
     search: SearchState,
     dialogs: Dialogs,
     pending_file: Option<(FileAction, Receiver<platform::DialogResult>)>,
@@ -203,6 +225,7 @@ impl App {
             last_probe: None,
             tab: Tab::Memory,
             fwmap: None,
+            console: Console { focus: true, ..Console::default() },
             search: SearchState::default(),
             dialogs: Dialogs::default(),
             pending_file: None,
@@ -225,6 +248,7 @@ impl App {
         }
         match tab.as_deref() {
             Some("map") => app.tab = Tab::Map,
+            Some("bus") => app.tab = Tab::Bus,
             Some("wiring") => app.tab = Tab::Wiring,
             _ => {}
         }
@@ -311,7 +335,15 @@ impl App {
             self.job = None;
             self.progress = None;
             match r {
-                Err(e) => self.log(LogKind::Error, format!("{} failed: {e}", kind.label())),
+                Err(e) => {
+                    if kind == JobKind::Bus {
+                        if let Some(text) = self.console.sending.take() {
+                            self.console_push(crate::bus::LineKind::Command, format!("> {text}"));
+                        }
+                        self.console_push(crate::bus::LineKind::Error, format!("  {e}"));
+                    }
+                    self.log(LogKind::Error, format!("{} failed: {e}", kind.label()))
+                }
                 Ok(outcome) => {
                     self.log(LogKind::Good, format!("{} done.", kind.label()));
                     self.handle_outcome(outcome);
@@ -329,6 +361,14 @@ impl App {
                 self.hex.goto(0);
             }
             Outcome::Status(s) => self.dialogs.sreg = Some(s),
+            Outcome::Bus { lines, reply } => {
+                self.console.sending = None;
+                self.console.lines.extend(lines);
+                if reply.is_some() {
+                    self.console.reply = reply;
+                }
+                self.console_trim();
+            }
             Outcome::Detected { id, i2c, sfdp } => {
                 if !id.is_empty() {
                     let hex: String = id.iter().map(|b| format!("{b:02X}")).collect();
@@ -456,6 +496,8 @@ impl App {
                 (true, "Save buffer", vec![("Binary file (*.bin)", "*.bin"), ("Intel HEX (*.hex)", "*.hex"), ("All files", "*.*")], name, "bin")
             }
             FileAction::ChipList => (false, "Load chip list", vec![("Chip list (*.dat;*.xml)", "*.dat;*.xml"), ("All files", "*.*")], String::new(), "dat"),
+            FileAction::ScriptOpen => (false, "Run bus script", vec![("Bus script (*.txt)", "*.txt"), ("All files", "*.*")], String::new(), "txt"),
+            FileAction::ScriptSave => (true, "Save commands as a script", vec![("Bus script (*.txt)", "*.txt"), ("All files", "*.*")], "bus-script.txt".to_string(), "txt"),
         };
         let rx = platform::spawn_dialog(
             save,
@@ -500,6 +542,200 @@ impl App {
                 }
                 Err(e) => self.log(LogKind::Error, format!("Could not load the chip list: {e}")),
             },
+            FileAction::ScriptOpen => match std::fs::read_to_string(&path) {
+                Ok(text) => {
+                    self.console_push(crate::bus::LineKind::Note, format!("Running script {}", path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()));
+                    match crate::bus::parse_script(&text) {
+                        Ok(commands) if commands.is_empty() => self.console_push(crate::bus::LineKind::Error, "  The script has no commands."),
+                        Ok(commands) => {
+                            self.console.sending = None;
+                            self.start(JobKind::Bus, Job::Bus(commands))
+                        }
+                        Err(e) => self.console_push(crate::bus::LineKind::Error, format!("  {e} Nothing was run.")),
+                    }
+                }
+                Err(e) => self.console_push(crate::bus::LineKind::Error, format!("Cannot read {}: {e}", path.display())),
+            },
+            FileAction::ScriptSave => {
+                let mut text = String::from("# Bus script for Burnish ChipFlash\n");
+                for line in &self.console.history {
+                    text.push_str(line);
+                    text.push('\n');
+                }
+                match std::fs::write(&path, text) {
+                    Ok(()) => self.console_push(crate::bus::LineKind::Note, format!("Saved {} commands to {}", self.console.history.len(), path.display())),
+                    Err(e) => self.console_push(crate::bus::LineKind::Error, format!("Cannot write {}: {e}", path.display())),
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ bus console
+
+    fn console_push(&mut self, kind: crate::bus::LineKind, text: impl Into<String>) {
+        self.console.lines.push(crate::bus::Line::new(kind, text));
+        self.console_trim();
+    }
+
+    fn console_trim(&mut self) {
+        if self.console.lines.len() > 5000 {
+            self.console.lines.drain(..1000);
+        }
+    }
+
+    /// Run one typed command line.
+    fn console_run(&mut self, text: &str) {
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        if text.eq_ignore_ascii_case("help") || text == "?" {
+            self.console_push(crate::bus::LineKind::Command, "> help");
+            for line in crate::bus::HELP {
+                self.console_push(crate::bus::LineKind::Note, format!("  {line}"));
+            }
+            return;
+        }
+        match crate::bus::parse_line(text) {
+            Ok(Some(command)) => {
+                if self.console.history.last().map(String::as_str) != Some(command.text.as_str()) {
+                    self.console.history.push(command.text.clone());
+                }
+                self.console.recall = None;
+                self.console.sending = Some(command.text.clone());
+                self.start(JobKind::Bus, Job::Bus(vec![command]));
+            }
+            Ok(None) => {}
+            Err(e) => {
+                self.console_push(crate::bus::LineKind::Command, format!("> {text}"));
+                self.console_push(crate::bus::LineKind::Error, format!("  {e}"));
+            }
+        }
+    }
+
+    /// The Bus tab: type raw SPI and I2C commands and see the replies.
+    fn bus_console(&mut self, ui: &mut egui::Ui) {
+        use crate::bus::LineKind;
+        let busy = self.busy();
+        let mut run: Option<String> = None;
+        ui.horizontal(|ui| {
+            let button_room = 70.0;
+            let edit = egui::TextEdit::singleline(&mut self.console.input)
+                .font(egui::TextStyle::Monospace)
+                .hint_text("spi 9F read 3    i2c 50 write 00 read 16    scan    help")
+                .desired_width((ui.available_width() - button_room).max(120.0));
+            let r = ui.add(edit);
+            if self.console.focus {
+                r.request_focus();
+                self.console.focus = false;
+            }
+            if r.has_focus() && !self.console.history.is_empty() {
+                let (up, down) = ui.input(|i| (i.key_pressed(egui::Key::ArrowUp), i.key_pressed(egui::Key::ArrowDown)));
+                let last = self.console.history.len() - 1;
+                if up {
+                    let at = self.console.recall.map(|p| p.saturating_sub(1)).unwrap_or(last);
+                    self.console.recall = Some(at);
+                    self.console.input = self.console.history[at].clone();
+                } else if down {
+                    match self.console.recall {
+                        Some(p) if p < last => {
+                            self.console.recall = Some(p + 1);
+                            self.console.input = self.console.history[p + 1].clone();
+                        }
+                        Some(_) => {
+                            self.console.recall = None;
+                            self.console.input.clear();
+                        }
+                        None => {}
+                    }
+                }
+            }
+            let entered = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let clicked = ui.add_enabled(!busy, egui::Button::new("Run").min_size(Vec2::new(54.0, 0.0))).clicked();
+            if (entered || clicked) && !busy {
+                run = Some(std::mem::take(&mut self.console.input));
+                self.console.focus = true;
+            } else if entered {
+                self.console.focus = true;
+            }
+        });
+        ui.add_space(2.0);
+        let mut action: Option<&str> = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            for (label, command, tip) in [
+                ("I2C scan", "scan", "Look for I2C devices at every address."),
+                ("SPI ID", "spi 9F read 3", "Ask an SPI flash chip for its ID."),
+                ("SPI status", "spi 05 read 1", "Read an SPI flash chip's status register."),
+                ("SPI description", "spi 5A 00 00 00 00 read 16", "Read the start of an SPI flash chip's parameter table."),
+            ] {
+                if ui.add_enabled(!busy, egui::Button::new(label).small()).on_hover_text(format!("{tip}\n{command}")).clicked() {
+                    run = Some(command.to_string());
+                }
+            }
+            ui.separator();
+            if ui.add_enabled(!busy, egui::Button::new("Run script...").small()).on_hover_text("Run the commands in a text file, one per line.").clicked() {
+                action = Some("open");
+            }
+            if ui.add_enabled(!self.console.history.is_empty(), egui::Button::new("Save as script...").small()).on_hover_text("Save the commands run so far to a text file.").clicked() {
+                action = Some("save");
+            }
+            let reply_len = self.console.reply.as_ref().map(Vec::len).unwrap_or(0);
+            if ui
+                .add_enabled(reply_len > 0, egui::Button::new("Reply to buffer").small())
+                .on_hover_text(if reply_len > 0 { format!("Replace the buffer with the {reply_len} bytes of the last reply.") } else { "Nothing has been read yet.".to_string() })
+                .clicked()
+            {
+                action = Some("buffer");
+            }
+            if ui.add_enabled(!self.console.lines.is_empty(), egui::Button::new("Copy").small()).on_hover_text("Copy the whole transcript.").clicked() {
+                action = Some("copy");
+            }
+            if ui.add_enabled(!self.console.lines.is_empty(), egui::Button::new("Clear").small()).clicked() {
+                action = Some("clear");
+            }
+        });
+        ui.weak("Commands are sent to the chip exactly as typed. The connection check, write protection handling and automatic backup do not apply here.");
+        ui.separator();
+
+        let visuals = ui.visuals().clone();
+        egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
+            if self.console.lines.is_empty() {
+                ui.add_space(6.0);
+                ui.weak("Nothing sent yet. Try one of the buttons above, or type help.");
+            }
+            for line in &self.console.lines {
+                let color = match line.kind {
+                    LineKind::Command => ACCENT,
+                    LineKind::Reply => visuals.strong_text_color(),
+                    LineKind::Note => visuals.text_color(),
+                    LineKind::Error => BAD,
+                };
+                ui.label(RichText::new(&line.text).monospace().color(color));
+            }
+        });
+
+        match action {
+            Some("open") => self.open_dialog(FileAction::ScriptOpen),
+            Some("save") => self.open_dialog(FileAction::ScriptSave),
+            Some("buffer") => {
+                if let Some(reply) = self.console.reply.clone() {
+                    self.log(LogKind::Info, format!("The buffer now holds the {} bytes of the last bus reply.", reply.len()));
+                    self.buffer = reply;
+                    self.file_name = None;
+                    self.hex.goto(0);
+                    self.tab = Tab::Memory;
+                }
+            }
+            Some("copy") => {
+                let text = self.console.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
+                ui.ctx().copy_text(text);
+            }
+            Some("clear") => self.console.lines.clear(),
+            _ => {}
+        }
+        if let Some(text) = run {
+            self.console_run(&text);
         }
     }
 
@@ -1058,6 +1294,9 @@ impl App {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.tab, Tab::Memory, RichText::new("Memory").size(14.0));
             ui.selectable_value(&mut self.tab, Tab::Map, RichText::new("Map").size(14.0));
+            if ui.selectable_value(&mut self.tab, Tab::Bus, RichText::new("Bus").size(14.0)).clicked() {
+                self.console.focus = true;
+            }
             ui.selectable_value(&mut self.tab, Tab::Wiring, RichText::new("Wiring").size(14.0));
             if let Some(id) = &self.detected_id {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1110,6 +1349,7 @@ impl App {
                 }
             }
             Tab::Map => self.firmware_map(ui),
+            Tab::Bus => self.bus_console(ui),
             Tab::Wiring => self.wiring(ui),
         }
     }
@@ -1715,14 +1955,16 @@ impl App {
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         use egui::{Key, KeyboardShortcut, Modifiers};
         let sc = |k| KeyboardShortcut::new(Modifiers::COMMAND, k);
+        // Copy and select-all belong to text fields unless the hex view has the focus.
+        let hex_focused = self.hex.focused;
         let (open, save, copy, find, goto, all) = ctx.input_mut(|i| {
             (
                 i.consume_shortcut(&sc(Key::O)),
                 i.consume_shortcut(&sc(Key::S)),
-                i.consume_shortcut(&sc(Key::C)),
+                hex_focused && i.consume_shortcut(&sc(Key::C)),
                 i.consume_shortcut(&sc(Key::F)),
                 i.consume_shortcut(&sc(Key::G)),
-                i.consume_shortcut(&sc(Key::A)),
+                hex_focused && i.consume_shortcut(&sc(Key::A)),
             )
         });
         if open {

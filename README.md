@@ -43,6 +43,8 @@ microcontrollers) are shown in search results but marked "not yet supported".
 - Read, write, erase, blank-check and verify
 - Firmware map: shows the layout of a dump at a glance and lists the boot
   images, file systems, compressed data and keys found in it
+- Bus console: send raw SPI and I2C commands, scan the I2C bus for devices,
+  and save command sequences as scripts
 - Hex editor with find, fill and go-to
 - Opens binary and Intel HEX files; saves either format
 - Status register view and write for SPI flash
@@ -84,6 +86,37 @@ You can also open a dump straight into the map from the command line:
 ```
 burnish-chipflash --tab map dump.bin
 ```
+
+## Bus console
+
+The **Bus** tab talks to whatever is wired to the programmer, not only memory
+chips. Type a command and press Enter:
+
+| Command | What it does |
+|---|---|
+| `spi 9F read 3` | One chip-select frame: send `9F`, then read 3 bytes |
+| `i2c 50 write 00 10 read 16` | Write `00 10` to the device at address 0x50, then read 16 bytes |
+| `i2c 68` | Check whether a device answers at 0x68 |
+| `scan` | Try every I2C address from 0x08 to 0x77 and show which ones answer |
+| `delay 20` | Wait 20 ms (useful in scripts) |
+| `help` | Show the command summary |
+
+Bytes are hex (`9F`, `0x9F`, or run together as `9F0000`). I2C addresses are
+7-bit. Counts are decimal, or hex with `0x`. Text after `#` is ignored.
+
+- **I2C scan** shows the answering addresses in a grid and suggests what kind
+  of part is commonly found at each one. These are guesses: many parts share
+  addresses.
+- **History:** the up and down arrows recall earlier commands.
+- **Scripts:** *Save as script* writes the commands run so far to a text
+  file, one per line; *Run script* runs such a file and stops at the first
+  failure.
+- **Reply to buffer** puts the bytes of the last reply into the hex editor,
+  where they can be saved or inspected in the Map tab.
+
+Commands are sent exactly as typed. The connection check, write protection
+handling and automatic backup do not apply in the console, so a typed erase
+or write command takes effect immediately.
 
 ## Safety features
 

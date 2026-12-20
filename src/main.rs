@@ -2,6 +2,7 @@
 
 mod app;
 mod backup;
+mod bus;
 mod ch341;
 mod chipdb;
 mod codec;

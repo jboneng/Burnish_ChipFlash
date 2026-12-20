@@ -33,6 +33,8 @@ pub enum Job {
     ReadStatus,
     WriteStatus(Vec<u8>),
     Unprotect(Chip),
+    /// Raw SPI and I2C commands typed in the bus console.
+    Bus(Vec<crate::bus::Command>),
 }
 
 #[derive(Clone, Debug)]
@@ -42,6 +44,8 @@ pub enum Outcome {
     Detected { id: Vec<u8>, i2c: Vec<u8>, sfdp: Option<sfdp::Info> },
     Data(Vec<u8>),
     Status(Vec<u8>),
+    /// Console transcript lines, and the bytes of the last reply.
+    Bus { lines: Vec<crate::bus::Line>, reply: Option<Vec<u8>> },
 }
 
 pub enum Msg {
@@ -173,6 +177,7 @@ fn execute(dev: &Ch341, job: Job, cx: &Context) -> Result<Outcome> {
             unprotect(dev, &chip, cx)?;
             Ok(Outcome::Nothing)
         }
+        Job::Bus(commands) => Ok(bus_console(dev, &commands, cx)),
     }
 }
 
@@ -243,6 +248,85 @@ fn detect(dev: &Ch341, cx: &Context) -> Result<Outcome> {
         cx.log(format!("Chip ID: {}", hex(&id)));
     }
     Ok(Outcome::Detected { id, i2c, sfdp })
+}
+
+// ================================================================ bus console
+
+/// Run console commands in order. They are sent exactly as given: no
+/// connection check, protection handling or backup applies here. The first
+/// failure ends the run and is reported as the last transcript line.
+fn bus_console(dev: &Ch341, commands: &[crate::bus::Command], cx: &Context) -> Outcome {
+    use crate::bus::{Line, LineKind, Op};
+    let mut lines: Vec<Line> = Vec::new();
+    let mut reply: Option<Vec<u8>> = None;
+    let mut spi_open = false;
+    let result: Result<()> = (|| {
+        for (n, command) in commands.iter().enumerate() {
+            cx.check()?;
+            cx.progress(n as u64, commands.len() as u64, "Bus commands");
+            lines.push(Line::new(LineKind::Command, format!("> {}", command.text)));
+            // The SPI pins are driven only while SPI commands run.
+            if spi_open && !matches!(command.op, Op::Spi { .. } | Op::Delay(_)) {
+                spi_open = false;
+                dev.spi_end()?;
+            }
+            match &command.op {
+                Op::Spi { tx, read } => {
+                    if !spi_open {
+                        dev.spi_begin()?;
+                        spi_open = true;
+                    }
+                    let back = dev.spi_transfer(tx, *read)?;
+                    if back.is_empty() {
+                        lines.push(Line::new(LineKind::Note, format!("  sent {} byte{}", tx.len(), if tx.len() == 1 { "" } else { "s" })));
+                    } else {
+                        lines.extend(crate::bus::hex_lines(&back).into_iter().map(|t| Line::new(LineKind::Reply, format!("  {t}"))));
+                        reply = Some(back);
+                    }
+                }
+                Op::I2c { addr, write, read } => {
+                    if !dev.i2c_probe(*addr)? {
+                        return Err(format!("No device answered at I2C address 0x{addr:02X}."));
+                    }
+                    if *read > 0 {
+                        let back = dev.i2c_read(*addr, write, *read)?;
+                        lines.extend(crate::bus::hex_lines(&back).into_iter().map(|t| Line::new(LineKind::Reply, format!("  {t}"))));
+                        reply = Some(back);
+                    } else if !write.is_empty() {
+                        dev.i2c_write(*addr, write, &[])?;
+                        lines.push(Line::new(LineKind::Note, format!("  wrote {} byte{}", write.len(), if write.len() == 1 { "" } else { "s" })));
+                    } else {
+                        lines.push(Line::new(LineKind::Note, "  the device answered"));
+                    }
+                }
+                Op::Scan => {
+                    let mut found = Vec::new();
+                    for addr in crate::bus::SCAN_FIRST..=crate::bus::SCAN_LAST {
+                        cx.check()?;
+                        if dev.i2c_probe(addr)? {
+                            found.push(addr);
+                        }
+                    }
+                    lines.extend(crate::bus::scan_report(&found).into_iter().map(|l| Line::new(l.kind, format!("  {}", l.text))));
+                }
+                Op::Delay(ms) => {
+                    let until = Instant::now() + Duration::from_millis(*ms);
+                    while Instant::now() < until {
+                        cx.check()?;
+                        std::thread::sleep(Duration::from_millis(10).min(until.saturating_duration_since(Instant::now())));
+                    }
+                }
+            }
+        }
+        Ok(())
+    })();
+    if spi_open {
+        let _ = dev.spi_end();
+    }
+    if let Err(e) = result {
+        lines.push(Line::new(LineKind::Error, format!("  {e}")));
+    }
+    Outcome::Bus { lines, reply }
 }
 
 // ================================================================ safety checks
