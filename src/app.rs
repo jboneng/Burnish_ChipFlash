@@ -665,7 +665,8 @@ impl App {
             Ok(unpacked) => {
                 let checked = if unpacked.verified { "checksum correct" } else { "this format carries no checksum to confirm it" };
                 self.log(LogKind::Good, format!("Unpacked {} at {:06X}: {} bytes ({checked}).", packing.label(), at, unpacked.data.len()));
-                let name = format!("{}_{:06X}_unpacked.bin", region.slug(), region.offset);
+                let ext = crate::fwmap::extension_for(&unpacked.data);
+                let name = format!("{}_{:06X}_unpacked.{ext}", region.slug(), region.offset);
                 self.save_bytes(unpacked.data, name, format!("unpacked {} from {:06X}", packing.label(), at));
             }
             Err(e) => self.log(LogKind::Error, format!("Could not unpack the {} data at {:06X}: {e}.", packing.label(), at)),
@@ -1750,7 +1751,8 @@ impl App {
             ui.label(RichText::new(format!("{} recognised", if map.regions.len() == 1 { "1 item".to_string() } else { format!("{} items", map.regions.len()) })).small().color(weak));
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 egui::Grid::new("fwmap_regions").num_columns(5).striped(true).spacing([18.0, 5.0]).show(ui, |ui| {
-                    for h in ["Offset", "Size", "Type", "Details", ""] {
+                    // The buttons come before the details, so long details cannot push them out of view.
+                    for h in ["Offset", "Size", "Type", "", "Details"] {
                         ui.label(RichText::new(h).small().strong().color(weak));
                     }
                     ui.end_row();
@@ -1763,7 +1765,6 @@ impl App {
                             None => "-".into(),
                         });
                         ui.label(r.kind);
-                        ui.label(&r.detail);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             let next = map.regions.iter().map(|o| o.offset).find(|&o| o > r.offset).unwrap_or(map.len);
@@ -1784,6 +1785,7 @@ impl App {
                                 }
                             }
                         });
+                        ui.add(egui::Label::new(&r.detail).extend()).on_hover_text(&r.detail);
                         ui.end_row();
                     }
                 });

@@ -240,9 +240,20 @@ pub fn scan(d: &[u8]) -> Vec<Region> {
     let mut jffs2: Option<Run> = None;
     let mut ubi: Option<Run> = None;
     let mut env_end = 0usize;
+    let mut packed_end = 0usize;
 
     for i in 0..d.len() {
+        // Nothing inside a checked compressed stream is a format of its own.
+        if i < packed_end {
+            continue;
+        }
         let rest = &d[i..];
+        if d.get(i + 1).is_some_and(|&b| crate::unpack::zlib_header(d[i], b)) {
+            if let Some(end) = zlib(&mut sc, i) {
+                packed_end = end;
+                continue;
+            }
+        }
         match d[i] {
             0x27 if rest.starts_with(&[0x27, 0x05, 0x19, 0x56]) => uimage(&mut sc, i),
             b'h' if rest.starts_with(b"hsqs") => squashfs(&mut sc, i),
@@ -287,6 +298,11 @@ pub fn scan(d: &[u8]) -> Vec<Region> {
                     sc.add(i, None, "PEM text block", label[..end].to_string());
                 }
             }
+            b'N' if rest.starts_with(b"NES\x1A") => {
+                if let Some((len, detail)) = nes_game(rest) {
+                    sc.add(i, Some(len), NES_GAME, detail);
+                }
+            }
             b'A' if rest.starts_with(b"ANDROID!") => sc.add(i, None, "Android boot image", String::new()),
             b'E' if rest.starts_with(b"EFI PART") && le32(d, i + 8) == Some(0x0001_0000) => sc.add(i, None, "GPT partition table", String::new()),
             b'S' if rest.starts_with(b"SQLite format 3\0") => sc.add(i, None, "SQLite database", String::new()),
@@ -303,7 +319,49 @@ pub fn scan(d: &[u8]) -> Vec<Region> {
     sc.flush(&mut jffs2, JFFS2, "nodes", 2, 12);
     sc.flush(&mut ubi, UBI, "erase blocks", 1, 64);
     sc.out.sort_by_key(|r| r.offset);
+    // A compressed file system is made of many small streams; listing each would bury it.
+    let systems: Vec<std::ops::Range<usize>> = sc
+        .out
+        .iter()
+        .filter(|r| matches!(r.kind, "SquashFS file system" | "CramFS file system" | JFFS2 | UBI))
+        .filter_map(|r| r.len.map(|len| r.offset..r.offset + len))
+        .collect();
+    sc.out.retain(|r| r.kind != ZLIB || !systems.iter().any(|s| s.contains(&r.offset)));
     sc.out
+}
+
+/// File name ending that suits data with these contents.
+pub fn extension_for(data: &[u8]) -> &'static str {
+    match contents(data) {
+        Some((_, ext)) => ext,
+        None => "bin",
+    }
+}
+
+/// What a piece of unpacked data holds, judged by how it starts, with a file name ending.
+fn contents(d: &[u8]) -> Option<(String, &'static str)> {
+    let known: [(&[u8], &str, &'static str); 9] = [
+        (b"\x7FELF", "an ELF program", "elf"),
+        (b"\x89PNG\r\n\x1A\n", "a PNG image", "png"),
+        (b"\xFF\xD8\xFF", "a JPEG image", "jpg"),
+        (b"GIF8", "a GIF image", "gif"),
+        (b"PK\x03\x04", "a ZIP archive", "zip"),
+        (b"hsqs", "a SquashFS file system", "squashfs"),
+        (b"\x1F\x8B\x08", "gzip compressed data", "gz"),
+        (b"\xD0\x0D\xFE\xED", "a device tree", "dtb"),
+        (b"070701", "a cpio archive", "cpio"),
+    ];
+    if d.starts_with(b"NES\x1A") {
+        return nes_game(d).map(|(_, detail)| (format!("a NES game, {detail}"), "nes"));
+    }
+    if let Some((_, what, ext)) = known.iter().find(|(magic, _, _)| d.starts_with(magic)) {
+        return Some((what.to_string(), ext));
+    }
+    let head = &d[..d.len().min(512)];
+    if head.len() >= 16 && head.iter().all(|&b| printable(b) || matches!(b, b'\n' | b'\r' | b'\t')) {
+        return Some(("text".into(), "txt"));
+    }
+    None
 }
 
 // ---------------------------------------------------------------- formats
@@ -395,6 +453,45 @@ fn gzip(sc: &mut Scanner, i: usize) {
     let name = if flags & 0x0C == 0x08 { text_at(d, i + 10, 48) } else { String::new() };
     sc.add(i, None, "gzip compressed data", if name.is_empty() { String::new() } else { format!("original name \"{name}\"") });
     sc.packed(Packing::Gzip, i);
+}
+
+const ZLIB: &str = "zlib compressed data";
+const NES_GAME: &str = "NES game";
+
+/// A zlib stream is accepted only when it unpacks completely and its
+/// checksum matches, as its two-byte start is far too common on its own.
+/// Returns the offset just past the stream.
+fn zlib(sc: &mut Scanner, i: usize) -> Option<usize> {
+    let d = sc.d;
+    if i >= 4 && &d[i - 4..i] == b"IDAT" {
+        return None;
+    }
+    let got = crate::unpack::unzlib(&d[i..], 64 << 20).ok()?;
+    if got.data.len() < 16 {
+        return None;
+    }
+    let len = got.consumed?;
+    let mut detail = format!("unpacks to {}", size_text(got.data.len() as u64));
+    if let Some((what, _)) = contents(&got.data) {
+        detail = format!("{detail}; holds {what}");
+    }
+    sc.add(i, Some(len as u64), ZLIB, detail);
+    sc.packed(Packing::Zlib, i);
+    Some(i + len)
+}
+
+/// Size and description of a NES game image, from its 16-byte header.
+fn nes_game(d: &[u8]) -> Option<(u64, String)> {
+    let h = d.get(..16)?;
+    let (program, graphics) = (u64::from(h[4]), u64::from(h[5]));
+    let newer = h[7] & 0x0C == 0x08;
+    if &h[..4] != b"NES\x1A" || program == 0 || (!newer && h[12..16] != [0; 4]) {
+        return None;
+    }
+    let trainer = if h[6] & 0x04 != 0 { 512 } else { 0 };
+    let mapper = u32::from(h[6] >> 4) | u32::from(h[7] & 0xF0);
+    let len = 16 + trainer + program * 16384 + graphics * 8192;
+    Some((len, format!("{} KB program, {} KB graphics, mapper {mapper}", program * 16, graphics * 8)))
 }
 
 fn lzma(sc: &mut Scanner, i: usize) {
@@ -709,6 +806,40 @@ mod tests {
         assert_eq!((found[0].slug(), found[5].slug()), ("gzip-compressed-data".to_string(), "u-boot-boot-loader".to_string()));
         assert_eq!(found[4].detail, "RSA PRIVATE KEY");
         assert_eq!(found[6].detail, "32-bit little-endian, ARM");
+    }
+
+    #[test]
+    fn zlib_streams_are_found_checked_and_described() {
+        use crate::unpack::{samples, unpack};
+        let stream = samples::hex(samples::ZLIB_HELLO);
+        // a stored-block stream holding a small game image: 16-byte header, 16 KB program, 8 KB graphics
+        let mut game = b"NES\x1A\x01\x01\x10\x00".to_vec();
+        game.resize(16, 0);
+        game.resize(16 + 16384 + 8192, 0x5A);
+        let mut packed = vec![0x78, 0x01, 0x01];
+        packed.extend((game.len() as u16).to_le_bytes());
+        packed.extend((!(game.len() as u16)).to_le_bytes());
+        packed.extend(&game);
+        packed.extend(crate::codec::adler32(&game).to_be_bytes());
+
+        let mut d = noise(0x10000);
+        place(&mut d, 0x100, &stream);
+        place(&mut d, 0x200, &stream[..stream.len() - 1]); // damaged: last checksum byte differs
+        d[0x200 + stream.len() - 1] = !stream[stream.len() - 1];
+        place(&mut d, 0x1000, &packed);
+        let found = scan(&d);
+        assert_eq!(kinds(&d), vec![(0x100, ZLIB), (0x1000, ZLIB)], "{found:?}");
+        assert_eq!((found[0].len, found[0].unpack), (Some(stream.len()), Some((Packing::Zlib, 0x100))));
+        assert_eq!(found[0].detail, "unpacks to 24 bytes; holds text");
+        assert_eq!(found[1].len, Some(packed.len()));
+        assert_eq!(found[1].detail, "unpacks to 24.0 KB; holds a NES game, 16 KB program, 8 KB graphics, mapper 1");
+        let out = unpack(Packing::Zlib, &d[0x1000..]).unwrap().data;
+        assert_eq!((out == game, extension_for(&out)), (true, "nes"));
+        // the same game stored unpacked is found by its header
+        let mut raw = vec![0xFFu8; 0x8000];
+        raw.extend(&game);
+        assert_eq!(kinds(&raw), vec![(0x8000, NES_GAME)]);
+        assert_eq!(scan(&raw)[0].len, Some(game.len()));
     }
 
     #[test]

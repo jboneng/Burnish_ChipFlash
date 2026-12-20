@@ -1,0 +1,106 @@
+# Formats the firmware map recognises
+
+This is the full list of what the **Map** tab can find in a dump, and what it
+can do with each item.
+
+Every listed item has a **Save** button that writes the item to its own file.
+The "Size known" column says how much is saved:
+
+- **yes**: the format states its size, so exactly that much is saved.
+- **no**: the format does not state a size, so the item is saved up to the
+  start of the next item, or to the end of the buffer.
+
+## Compressed data
+
+| Format | Size known | Unpack | Notes |
+|---|---|---|---|
+| gzip | no | yes | Checked against its stored CRC-32 and length |
+| zlib | yes | yes | Listed only when it unpacks completely and its Adler-32 checksum matches |
+| LZMA (single stream with 13-byte header) | no | yes | Carries no checksum, so damage may go unnoticed |
+| XZ | no | no | |
+| bzip2 | no | no | |
+| Zstandard | no | no | |
+| LZ4 (frame format) | no | no | |
+| ZIP archive | no | no | |
+
+Formats without unpacking can still be saved and unpacked with another tool.
+
+Unpacked output is limited to 256 MB.
+
+zlib streams inside a SquashFS, CramFS, JFFS2 or UBI area are not listed one
+by one, because such a file system is made of many of them.
+
+## Boot images and settings
+
+| Format | Size known | Notes |
+|---|---|---|
+| U-Boot image | yes | Header checksum is checked. A gzip- or LZMA-packed payload can be unpacked |
+| U-Boot environment | yes | Says whether its checksum is valid |
+| U-Boot version text | no | Shown once, with the version |
+| Linux kernel version text | no | Shown once, with the version |
+| Device tree | yes | |
+| TRX firmware image | yes | |
+| Android boot image | no | |
+
+## File systems
+
+| Format | Size known | Notes |
+|---|---|---|
+| SquashFS, little-endian | yes | Flags an image that runs past the end of the dump |
+| SquashFS, big-endian | no | |
+| JFFS2 | yes | Reported as one run of nodes |
+| UBI | yes | Reported as one run of erase blocks |
+| CramFS | yes | |
+| ROMFS | yes | Shows the volume name |
+
+## PC firmware
+
+| Format | Size known |
+|---|---|
+| UEFI firmware volume | yes |
+| Intel flash descriptor | no |
+
+## Programs
+
+| Format | Size known | Notes |
+|---|---|---|
+| ELF | no | Shows word size, byte order and processor type |
+| PE (Windows or UEFI executable) | no | |
+
+## Other
+
+| Format | Size known | Notes |
+|---|---|---|
+| PEM text block (keys, certificates) | no | Shows the block's label |
+| GPT partition table | no | |
+| SQLite database | no | |
+| PNG image | no | |
+| JPEG image | no | |
+| GIF image | no | |
+| NES game image | yes | Shows program size, graphics size and mapper number |
+
+## What unpacked data is recognised as
+
+After unpacking, the program looks at the start of the result to describe it
+and to choose a file name ending:
+
+| Contents | File ending |
+|---|---|
+| NES game image | `.nes` |
+| ELF program | `.elf` |
+| PNG image | `.png` |
+| JPEG image | `.jpg` |
+| GIF image | `.gif` |
+| ZIP archive | `.zip` |
+| SquashFS file system | `.squashfs` |
+| gzip data | `.gz` |
+| Device tree | `.dtb` |
+| cpio archive | `.cpio` |
+| Plain text | `.txt` |
+| Anything else | `.bin` |
+
+## Anything else
+
+Data in a format not listed here shows up on the entropy strip but gets no
+entry in the list. To save it, select the bytes in the Memory tab and use
+**Buffer → Save selection to file**.

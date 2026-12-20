@@ -44,7 +44,7 @@ microcontrollers) are shown in search results but marked "not yet supported".
 - Firmware map: shows the layout of a dump at a glance and lists the boot
   images, file systems, compressed data and keys found in it
 - Carve and extract: save any recognised region or hex selection to its own
-  file, and unpack gzip and LZMA data
+  file, and unpack compressed data
 - Strings browser: lists the readable text in a dump, with a filter
 - Bus console: send raw SPI and I2C commands, scan the I2C bus for devices,
   and save command sequences as scripts
@@ -68,30 +68,19 @@ tables sit in the middle, and compressed or encrypted data scores highest.
 Hover for the address range and value; click to jump there in the Memory tab.
 
 **Recognised formats.** Below the strip is a list of what the scan found, with
-offset, size and details. Click an offset to go to it. The scan knows:
-
-| Kind | Formats |
-|---|---|
-| Boot | U-Boot images (with checksum check), U-Boot environment, U-Boot and Linux version text, device trees, TRX images, Android boot images |
-| File systems | SquashFS, JFFS2, UBI, CramFS, ROMFS |
-| Compressed data | gzip, LZMA, XZ, bzip2, Zstandard, LZ4, ZIP |
-| PC firmware | UEFI firmware volumes, Intel flash descriptor |
-| Programs | ELF, PE |
-| Other | PEM keys and certificates, GPT partition tables, SQLite databases, PNG, JPEG and GIF images |
-
-The scan looks for known signatures and checks headers where the format allows
-it. A vendor's own format will show up only as high-entropy data with no entry
-in the list. After editing the buffer by hand, press **Rescan**.
+offset, size and details. Click an offset to go to it. The scan knows the
+common boot images, file systems, compressed data, programs, keys and images
+found in firmware; the full list is in
+[docs/supported-formats.md](docs/supported-formats.md). A vendor's own format will show up only as high-entropy
+data with no entry in the list. After editing the buffer by hand, press
+**Rescan**.
 
 **Saving and unpacking.** Each entry has a **Save** button that writes that
 region to its own file. When the format states its size, exactly that much is
 saved; when it does not, the region is saved up to the next entry, and the
-button's tooltip says so. Entries holding gzip or LZMA data, including U-Boot
-images packed that way, also have an **Unpack** button that saves the unpacked
-contents. gzip data is checked against its stored checksum; LZMA carries none,
-so a damaged stream may only be noticed if it stops making sense. Open the
-unpacked file to map what is inside it. Other compression formats can be
-saved but not unpacked.
+button's tooltip says so. Entries holding compressed data the program can
+unpack also have an **Unpack** button that saves the unpacked contents. Open
+the unpacked file to map what is inside it.
 
 For anything the scan does not recognise, select the bytes in the Memory tab
 and use **Buffer → Save selection to file**.

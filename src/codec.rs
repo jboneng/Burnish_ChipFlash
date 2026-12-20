@@ -136,7 +136,7 @@ pub fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
     crc
 }
 
-fn adler32(data: &[u8]) -> u32 {
+pub fn adler32(data: &[u8]) -> u32 {
     let (mut a, mut b) = (1u32, 0u32);
     for chunk in data.chunks(5552) {
         for &x in chunk {
@@ -210,6 +210,18 @@ impl Huffman {
         Huffman { counts, symbols }
     }
 
+    /// Build a code set read from the data, refusing one no packer would
+    /// write: more codes than fit, or gaps that leave some bit patterns
+    /// without a meaning (allowed only for a set of at most one code).
+    fn checked(lengths: &[u8]) -> Result<Self, String> {
+        let used: u32 = lengths.iter().filter(|&&l| l != 0).map(|&l| 1u32 << (15 - l)).sum();
+        let codes = lengths.iter().filter(|&&l| l != 0).count();
+        if used > 1 << 15 || (used < 1 << 15 && codes > 1) {
+            return Err("bad huffman code lengths".into());
+        }
+        Ok(Self::new(lengths))
+    }
+
     fn decode(&self, br: &mut BitReader) -> Result<u16, String> {
         let (mut code, mut first, mut index) = (0i32, 0i32, 0i32);
         for len in 1..16 {
@@ -242,7 +254,7 @@ pub fn inflate(data: &[u8]) -> Result<Vec<u8>, String> {
 /// the output would exceed `max_out` bytes.
 pub fn inflate_limited(data: &[u8], max_out: usize) -> Result<(Vec<u8>, usize), String> {
     const TOO_BIG: &str = "the unpacked data is larger than the limit";
-    let mut out: Vec<u8> = Vec::with_capacity(data.len().saturating_mul(4).min(1 << 24));
+    let mut out: Vec<u8> = Vec::with_capacity(data.len().saturating_mul(4).min(1 << 16));
     let mut br = BitReader { data, pos: 0, bit: 0, bits: 0 };
     loop {
         let last = br.get(1)?;
@@ -286,7 +298,7 @@ pub fn inflate_limited(data: &[u8], max_out: usize) -> Result<(Vec<u8>, usize), 
                     for &o in ORDER.iter().take(hclen) {
                         cl[o] = br.get(3)? as u8;
                     }
-                    let clh = Huffman::new(&cl);
+                    let clh = Huffman::checked(&cl)?;
                     let mut lens = vec![0u8; hlit + hdist];
                     let mut i = 0;
                     while i < hlit + hdist {
@@ -310,7 +322,10 @@ pub fn inflate_limited(data: &[u8], max_out: usize) -> Result<(Vec<u8>, usize), 
                         }
                     }
                     lens.truncate(hlit + hdist);
-                    (Huffman::new(&lens[..hlit]), Huffman::new(&lens[hlit..]))
+                    if lens[256] == 0 {
+                        return Err("block without an end code".into());
+                    }
+                    (Huffman::checked(&lens[..hlit])?, Huffman::checked(&lens[hlit..])?)
                 };
                 loop {
                     let sym = lit.decode(&mut br)?;

@@ -1,7 +1,7 @@
-//! Unpacking of compressed data found in a dump: gzip and LZMA streams.
+//! Unpacking of compressed data found in a dump: gzip, zlib and LZMA streams.
 //! The stream may be followed by unrelated data, as it is inside a dump.
 
-use crate::codec::{crc32, inflate_limited};
+use crate::codec::{adler32, crc32, inflate_limited};
 
 /// Largest output accepted, so a damaged or hostile stream cannot exhaust memory.
 pub const MAX_OUTPUT: usize = 256 << 20;
@@ -10,6 +10,7 @@ pub const MAX_OUTPUT: usize = 256 << 20;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Packing {
     Gzip,
+    Zlib,
     Lzma,
 }
 
@@ -17,6 +18,7 @@ impl Packing {
     pub fn label(self) -> &'static str {
         match self {
             Packing::Gzip => "gzip",
+            Packing::Zlib => "zlib",
             Packing::Lzma => "LZMA",
         }
     }
@@ -34,6 +36,7 @@ pub struct Unpacked {
 pub fn unpack(packing: Packing, data: &[u8]) -> Result<Unpacked, String> {
     match packing {
         Packing::Gzip => gunzip(data, MAX_OUTPUT),
+        Packing::Zlib => unzlib(data, MAX_OUTPUT),
         Packing::Lzma => lzma_alone(data, MAX_OUTPUT),
     }
 }
@@ -68,6 +71,24 @@ pub fn gunzip(data: &[u8], max_out: usize) -> Result<Unpacked, String> {
         return Err("the unpacked data does not match its checksum; the stream is damaged or cut short".into());
     }
     Ok(Unpacked { data: out, consumed: Some(pos + used + 8), verified: true })
+}
+
+/// True when two bytes can be the start of a zlib stream.
+pub fn zlib_header(first: u8, second: u8) -> bool {
+    first & 0x0F == 8 && first >> 4 <= 7 && second & 0x20 == 0 && (u32::from(first) << 8 | u32::from(second)) % 31 == 0
+}
+
+/// Unpack a zlib stream and check its Adler-32 checksum.
+pub fn unzlib(data: &[u8], max_out: usize) -> Result<Unpacked, String> {
+    if data.len() < 2 || !zlib_header(data[0], data[1]) {
+        return Err("not zlib data".into());
+    }
+    let (out, used) = inflate_limited(&data[2..], max_out)?;
+    let trailer = data.get(2 + used..2 + used + 4).ok_or("the zlib data ends before its checksum")?;
+    if u32::from_be_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]) != adler32(&out) {
+        return Err("the unpacked data does not match its checksum; the stream is damaged or cut short".into());
+    }
+    Ok(Unpacked { data: out, consumed: Some(used + 6), verified: true })
 }
 
 // ---------------------------------------------------------------- LZMA
@@ -354,6 +375,7 @@ pub mod samples {
     // LZMA of the same text with an end marker, and with a known size
     pub const LZMA_HELLO_MARKER: &str = "5d00000100ffffffffffffffff00341949ee8de9560ac1b620b7ffffba340000";
     pub const LZMA_HELLO_SIZED: &str = "5d00000100180000000000000000341949ee8de9560ac1b620b7ffffba340000";
+    pub const ZLIB_HELLO: &str = "78dacb48cdc9c957c84027b90070be08bb";
     pub const TEXT: &[u8] = b"hello hello hello hello\n";
 }
 
@@ -379,6 +401,19 @@ mod tests {
     }
 
     #[test]
+    fn zlib_is_unpacked_and_checked() {
+        let mut packed = samples::hex(samples::ZLIB_HELLO);
+        let len = packed.len();
+        packed.extend_from_slice(&[0xFF; 32]);
+        let got = unpack(Packing::Zlib, &packed).unwrap();
+        assert_eq!((got.data.as_slice(), got.consumed, got.verified), (samples::TEXT, Some(len), true));
+        packed[len - 1] ^= 1;
+        assert!(unpack(Packing::Zlib, &packed).is_err());
+        assert!(unpack(Packing::Zlib, &packed[..len - 2]).is_err());
+        assert!(unpack(Packing::Zlib, &[0x78, 0x9D, 0, 0]).is_err());
+    }
+
+    #[test]
     fn lzma_is_unpacked_with_end_marker_or_known_size() {
         for packed in [hex(LZMA_HELLO_MARKER), hex(LZMA_HELLO_SIZED)] {
             let mut with_tail = packed.clone();
@@ -401,6 +436,7 @@ mod tests {
             let path = entry.path();
             let packing = match path.extension().and_then(|e| e.to_str()) {
                 Some("gz") => Packing::Gzip,
+                Some("zlib") => Packing::Zlib,
                 Some("lzma") => Packing::Lzma,
                 _ => continue,
             };
