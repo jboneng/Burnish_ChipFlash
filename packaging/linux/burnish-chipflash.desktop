@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Burnish ChipFlash
+Comment=Read, write and verify memory chips with a CH341A USB programmer
+Exec=burnish-chipflash
+Terminal=false
+Categories=Development;Electronics;
+Keywords=flash;eeprom;programmer;ch341a;spi;i2c;

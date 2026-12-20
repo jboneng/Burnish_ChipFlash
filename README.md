@@ -5,6 +5,21 @@ CH341A USB programmer. Written in Rust with [egui](https://github.com/emilk/egui
 
 ![Burnish ChipFlash main window with a Puya P25Q64H flash chip selected](docs/screenshot.png)
 
+## Installing
+
+Download the installer for your system from the
+[latest release](https://github.com/jboneng/Burnish_ChipFlash/releases/latest):
+
+| System | File |
+|---|---|
+| Windows 10/11 (64-bit) | `BurnishChipFlash-<version>-windows-x64-setup.exe` |
+| Linux (Debian, Ubuntu and relatives) | `burnish-chipflash_<version>_amd64.deb` |
+| macOS 11 or later | `BurnishChipFlash-<version>-macos-universal.dmg` |
+
+The installers are not code-signed, so Windows and macOS warn before running
+them. The release notes explain how to get past the warning and what each
+system needs. Windows is the only system the program has been run on so far.
+
 ## What it supports
 
 | Chip family | Examples |

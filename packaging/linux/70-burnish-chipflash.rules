@@ -1,0 +1,2 @@
+# Let the logged-in user reach a CH341A programmer without root.
+SUBSYSTEM=="usb", ATTR{idVendor}=="1a86", ATTR{idProduct}=="5512", TAG+="uaccess"

@@ -1,6 +1,6 @@
 [package]
 name = "burnish-chipflash"
-version = "0.1.0"
+version = "0.5.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "Memory chip programmer for CH341A USB adapters"
@@ -19,3 +19,19 @@ lto = "thin"
 
 [profile.dev]
 opt-level = 1
+
+[package.metadata.deb]
+name = "burnish-chipflash"
+maintainer = "jboneng <5837900+jboneng@users.noreply.github.com>"
+section = "electronics"
+priority = "optional"
+extended-description = """\
+Reads, writes, erases and verifies SPI flash, SPI and I2C EEPROM, F-RAM and \
+Microwire memory chips with a CH341A USB programmer."""
+depends = "$auto, libusb-1.0-0, libgl1, libegl1, libxkbcommon0, libxkbcommon-x11-0, libx11-6, libxcursor1, libxi6, libxrandr2, libwayland-client0, libwayland-egl1, zenity | kdialog"
+assets = [
+    ["target/release/burnish-chipflash", "usr/bin/", "755"],
+    ["packaging/linux/burnish-chipflash.desktop", "usr/share/applications/", "644"],
+    ["packaging/linux/70-burnish-chipflash.rules", "usr/lib/udev/rules.d/", "644"],
+    ["README.md", "usr/share/doc/burnish-chipflash/README.md", "644"],
+]
