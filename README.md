@@ -71,9 +71,23 @@ Hover for the address range and value; click to jump there in the Memory tab.
 offset, size and details. Click an offset to go to it. The scan knows the
 common boot images, file systems, compressed data, programs, keys and images
 found in firmware; the full list is in
-[docs/supported-formats.md](docs/supported-formats.md). A vendor's own format will show up only as high-entropy
-data with no entry in the list. After editing the buffer by hand, press
+[docs/supported-formats.md](docs/supported-formats.md). After editing the buffer by hand, press
 **Rescan**.
+
+**Unidentified data.** Whatever the scan does not recognise is still listed,
+in grey, so the list covers the whole buffer:
+
+- **Unidentified data** is a section in no known format. The entry says where
+  it starts and ends, whether it looks like text, program code, or compressed
+  or encrypted data, and shows the first letters when they look like a
+  format's signature.
+- **Offset table** is a run of rising numbers that point to places in the
+  buffer, which is how most archives list their files. Each piece the table
+  points to is listed as a **Table entry** and can be saved on its own.
+
+These entries are worked out from the shape of the data, so treat them as
+a starting point: section edges can be off, and a table is only reported when
+several signs agree, so some real tables are missed.
 
 **Saving and unpacking.** Each entry has a **Save** button that writes that
 region to its own file. When the format states its size, exactly that much is

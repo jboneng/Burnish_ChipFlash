@@ -15,6 +15,8 @@ pub struct Region {
     pub detail: String,
     /// Packed data this program can unpack: how it is packed and where it starts.
     pub unpack: Option<(Packing, usize)>,
+    /// True for an item worked out from the shape of the data, not from a known format.
+    pub guess: bool,
 }
 
 impl Region {
@@ -114,7 +116,10 @@ const MIN_BLOCK: usize = 256;
 pub fn analyse(data: &[u8]) -> Map {
     let block_size = data.len().div_ceil(TARGET_BLOCKS).max(MIN_BLOCK);
     let blocks = data.chunks(block_size).map(measure).collect();
-    Map { len: data.len(), block_size, blocks, regions: scan(data) }
+    let mut regions = scan(data);
+    regions.extend(crate::layout::guesses(data, &regions));
+    regions.sort_by_key(|r| r.offset);
+    Map { len: data.len(), block_size, blocks, regions }
 }
 
 fn measure(chunk: &[u8]) -> Block {
@@ -189,7 +194,7 @@ impl Scanner<'_> {
             Some(n) => Some(n as usize),
             None => None,
         };
-        self.out.push(Region { offset, len, kind, detail, unpack: None });
+        self.out.push(Region { offset, len, kind, detail, unpack: None, guess: false });
     }
 
     /// Note that the region just added holds packed data starting at `at`.

@@ -10,6 +10,7 @@ mod fileio;
 mod fwmap;
 mod hexview;
 mod icons;
+mod layout;
 mod ops;
 mod platform;
 mod sfdp;

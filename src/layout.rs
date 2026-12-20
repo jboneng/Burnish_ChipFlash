@@ -1,0 +1,462 @@
+//! Guesses about the parts of a dump that no known format explains: where
+//! each unexplained section starts and ends and what it looks like, and
+//! tables of offsets, which is how most archives list the files they hold.
+
+use crate::fwmap::Region;
+use std::ops::Range;
+
+pub const UNIDENTIFIED: &str = "Unidentified data";
+pub const TABLE: &str = "Offset table";
+pub const ENTRY: &str = "Table entry";
+
+/// Most entries of one table that are listed one by one.
+const MAX_ENTRIES: usize = 1024;
+
+/// Round address a section is expected to start on, and the padding expected before it.
+const ALIGNED: usize = 0x1000;
+const PADDING: usize = 32;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Fill {
+    Empty,
+    Dense,
+    Plain,
+}
+
+fn entropy(chunk: &[u8]) -> f32 {
+    let mut counts = [0u32; 256];
+    for &b in chunk {
+        counts[b as usize] += 1;
+    }
+    let n = chunk.len() as f32;
+    counts.iter().filter(|&&c| c > 0).map(|&c| c as f32 / n).map(|p| -p * p.log2()).sum()
+}
+
+fn uniform(chunk: &[u8]) -> bool {
+    chunk.first().is_some_and(|&f| (f == 0 || f == 0xFF) && chunk.iter().all(|&b| b == f))
+}
+
+fn le32(d: &[u8], at: usize) -> Option<usize> {
+    d.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
+}
+
+/// Split the dump into stretches of empty, dense and other data.
+fn runs(d: &[u8]) -> Vec<(Range<usize>, Fill)> {
+    let (block, dense) = if d.len() >= 1 << 20 { (1024, 7.0) } else { (256, 6.5) };
+    let mut out: Vec<(Range<usize>, Fill)> = Vec::new();
+    for (i, chunk) in d.chunks(block).enumerate() {
+        let fill = if uniform(chunk) {
+            Fill::Empty
+        } else if entropy(chunk) >= dense {
+            Fill::Dense
+        } else {
+            Fill::Plain
+        };
+        match out.last_mut() {
+            Some((range, last)) if *last == fill => range.end += chunk.len(),
+            _ => out.push((i * block..i * block + chunk.len(), fill)),
+        }
+    }
+    // Short stretches are noise: a little padding inside code, or a small
+    // table inside packed data. They join a neighbour, but data never
+    // becomes part of an empty stretch.
+    let fills: Vec<Fill> = out.iter().map(|r| r.1).collect();
+    for i in 0..out.len() {
+        let blocks = out[i].0.len().div_ceil(block);
+        let before = (i > 0).then(|| out[i - 1].1);
+        let after = fills.get(i + 1).copied();
+        let data = |f: &Fill| *f != Fill::Empty;
+        out[i].1 = match out[i].1 {
+            Fill::Empty if blocks < 4 => before.filter(data).or(after.filter(data)).unwrap_or(Fill::Empty),
+            Fill::Dense | Fill::Plain if blocks < 8 => before.filter(data).or(after.filter(data)).unwrap_or(out[i].1),
+            fill => fill,
+        };
+    }
+    let mut joined: Vec<(Range<usize>, Fill)> = Vec::new();
+    for (range, fill) in out {
+        match joined.last_mut() {
+            Some((last, f)) if *f == fill => last.end = range.end,
+            _ => joined.push((range, fill)),
+        }
+    }
+    // Sections are usually placed on a round address with padding in front.
+    // Such a start splits a stretch even when the padding is short.
+    let mut split: Vec<(Range<usize>, Fill)> = Vec::new();
+    for (range, fill) in joined {
+        let mut start = range.start;
+        if fill != Fill::Empty {
+            for at in (range.start.next_multiple_of(ALIGNED)..range.end).step_by(ALIGNED).filter(|&at| at >= range.start + PADDING) {
+                let pad = &d[at - PADDING..at];
+                if uniform(pad) && d[at] != pad[0] {
+                    split.push((start..at, fill));
+                    start = at;
+                }
+            }
+        }
+        split.push((start..range.end, fill));
+    }
+    let mut joined = split;
+    // Move the edges of empty stretches to the exact byte.
+    for i in 1..joined.len() {
+        let mut edge = joined[i].0.start;
+        if joined[i].1 == Fill::Empty {
+            while edge > joined[i - 1].0.start + 1 && d[edge - 1] == d[joined[i].0.start] {
+                edge -= 1;
+            }
+        } else if joined[i - 1].1 == Fill::Empty {
+            let fill = d[edge - 1];
+            while edge + 1 < joined[i].0.end && d[edge] == fill {
+                edge += 1;
+            }
+        }
+        joined[i - 1].0.end = edge;
+        joined[i].0.start = edge;
+    }
+    joined
+}
+
+/// The parts of the dump that recognised items account for, in order and
+/// without overlaps. An item that does not state its size is taken to run
+/// to the end of the stretch of data it sits in.
+fn covered(regions: &[Region], runs: &[(Range<usize>, Fill)]) -> Vec<Range<usize>> {
+    let mut spans: Vec<Range<usize>> = regions
+        .iter()
+        .map(|r| {
+            let end = match r.len {
+                Some(n) => r.offset + n,
+                None => runs.iter().find(|(range, _)| range.contains(&r.offset)).map_or(r.offset, |(range, _)| range.end),
+            };
+            r.offset..end
+        })
+        .collect();
+    spans.sort_by_key(|s| s.start);
+    let mut out: Vec<Range<usize>> = Vec::new();
+    for s in spans {
+        match out.last_mut() {
+            Some(last) if s.start <= last.end => last.end = last.end.max(s.end),
+            _ => out.push(s),
+        }
+    }
+    out
+}
+
+/// A few letters or digits at the very start that look like a format's signature.
+fn signature(d: &[u8]) -> Option<String> {
+    let n = d.iter().take(8).take_while(|b| b.is_ascii_alphanumeric()).count();
+    let padded = (2..4).contains(&n) && d.get(n..4).is_some_and(|rest| rest.iter().all(|&b| b == 0));
+    let varied = d[..n].iter().any(|&b| b != d[0]);
+    (varied && (n >= 4 || padded)).then(|| String::from_utf8_lossy(&d[..n]).into_owned())
+}
+
+fn describe(piece: &[u8]) -> String {
+    let text = piece.iter().filter(|&&b| (0x20..0x7F).contains(&b) || matches!(b, b'\n' | b'\r' | b'\t')).count();
+    let bits = entropy(piece);
+    if text * 10 >= piece.len() * 9 {
+        return "looks like text".into();
+    }
+    let what = if bits >= 7.2 {
+        "looks compressed or encrypted"
+    } else if bits < 3.0 {
+        "repetitive, such as a table or a simple picture"
+    } else {
+        "looks like program code or data"
+    };
+    match signature(piece) {
+        Some(s) => format!("{what}; starts with \"{s}\""),
+        None => what.into(),
+    }
+}
+
+fn guess(offset: usize, len: Option<usize>, kind: &'static str, detail: String) -> Region {
+    Region { offset, len, kind, detail, unpack: None, guess: true }
+}
+
+/// A column of rising numbers found at regular steps: one field of a table.
+struct Column {
+    first: usize,
+    values: Vec<usize>,
+}
+
+/// One or more columns of the same rows.
+
+struct Table {
+    start: usize,
+    last: usize,
+    stride: usize,
+    count: usize,
+    /// Every offset in the table, rising, without repeats.
+    offsets: Vec<usize>,
+}
+
+const STRIDES: [usize; 11] = [4, 8, 12, 16, 20, 24, 28, 32, 40, 48, 64];
+const MIN_ROWS: usize = 8;
+
+/// Find columns of offsets: a number at the same place in each row of a
+/// table, rising from row to row.
+fn tables(d: &[u8], skip: &[Range<usize>]) -> Vec<Table> {
+    let mut used = vec![false; d.len() / 4 + 1];
+    for s in skip {
+        let end = (s.end / 4).min(used.len());
+        used[(s.start / 4).min(end)..end].fill(true);
+    }
+    let mut found: Vec<Table> = Vec::new();
+    for stride in STRIDES {
+        for big_endian in [false, true] {
+            let read = |at: usize| {
+                let b = d.get(at..at + 4)?;
+                let v = if big_endian { u32::from_be_bytes([b[0], b[1], b[2], b[3]]) } else { u32::from_le_bytes([b[0], b[1], b[2], b[3]]) };
+                Some(v as usize).filter(|&v| v < d.len())
+            };
+            let mut columns: Vec<Column> = Vec::new();
+            for at in (0..d.len().saturating_sub(4)).step_by(4) {
+                if used[at / 4] {
+                    continue;
+                }
+                let (Some(a), Some(b)) = (read(at), read(at + stride)) else { continue };
+                if b <= a {
+                    continue;
+                }
+                let mut values = vec![a, b];
+                while let Some(v) = read(at + values.len() * stride).filter(|&v| v > values[values.len() - 1] && !used[(at + values.len() * stride) / 4]) {
+                    values.push(v);
+                }
+                // A plain count (1, 2, 3...) or other even steps is a ramp, not a list of files.
+                let even = values.windows(2).all(|w| w[1] - w[0] == values[1] - values[0]);
+                if values.len() < MIN_ROWS || even || values[values.len() - 1] - values[0] < 16 * values.len() {
+                    continue;
+                }
+                for k in 0..values.len() {
+                    used[(at + k * stride) / 4] = true;
+                }
+                columns.push(Column { first: at, values });
+            }
+            found.extend(columns.into_iter().map(|c| Table { start: c.first, last: c.first + (c.values.len() - 1) * stride, stride, count: c.values.len(), offsets: c.values }));
+        }
+    }
+    found
+}
+
+/// Work out what the offsets of a table count from. Each sign that a
+/// candidate is right adds to its score; a table is only reported when
+/// the signs agree, as rising numbers alone are common in any firmware.
+fn base_of(d: &[u8], t: &Table, known: &[usize]) -> Option<(usize, usize)> {
+    let (low, high) = (t.offsets[0], t.offsets[t.offsets.len() - 1]);
+    let behind = t.last + 4..=t.last + 4 + t.stride;
+    let before = (0..=t.stride + 8).step_by(4).filter_map(|i| t.start.checked_sub(i));
+    let after = (0..=t.stride).step_by(4).map(|j| t.last + 4 + j);
+    let mut best: Option<(usize, usize)> = None;
+    for base in before.chain(after).chain([0]) {
+        if base + high >= d.len() {
+            continue;
+        }
+        let mut score = 0;
+        // the data starts right behind the table
+        if behind.contains(&(base + low)) {
+            score += 2;
+        }
+        // the number of rows is stored where the offsets count from
+        if base < t.start && le32(d, base) == Some(t.count) {
+            score += 2;
+        }
+        // nearly every entry starts with the same two bytes
+        let heads: Vec<&[u8]> = t.offsets.iter().filter_map(|v| d.get(base + v..base + v + 2)).collect();
+        let same = heads.iter().filter(|h| **h == heads[0]).count();
+        if heads[0] != [0, 0] && heads[0] != [0xFF, 0xFF] && same * 10 >= t.offsets.len() * 9 {
+            score += 3;
+        }
+        // the entries are items the scan recognised
+        let hits = t.offsets.iter().filter(|v| known.binary_search(&(base + **v)).is_ok()).count();
+        if hits * 2 >= t.offsets.len() {
+            score += 3;
+        }
+        if score >= 4 && best.is_none_or(|(s, _)| score > s) {
+            best = Some((score, base));
+        }
+    }
+    best
+}
+
+/// Settle the rows and base of each column, then join the columns that
+/// belong to the same table. Numbers next to a table can happen to continue
+/// its rise, so a column may have picked up a row or two that are not part
+/// of it; each trimmed version is tried as well.
+fn resolved(d: &[u8], columns: Vec<Table>, known: &[usize]) -> Vec<(Table, usize)> {
+    let mut out: Vec<(Table, usize)> = Vec::new();
+    for c in columns {
+        let mut best: Option<(usize, Table, usize)> = None;
+        for (lead, tail) in [(0, 0), (1, 0), (0, 1), (1, 1), (2, 0), (0, 2), (2, 1), (1, 2), (2, 2)] {
+            if c.count < MIN_ROWS + lead + tail {
+                continue;
+            }
+            let t = Table { start: c.start + lead * c.stride, last: c.last - tail * c.stride, stride: c.stride, count: c.count - lead - tail, offsets: c.offsets[lead..c.count - tail].to_vec() };
+            if let Some((score, base)) = base_of(d, &t, known) {
+                if best.as_ref().is_none_or(|b| score > b.0) {
+                    best = Some((score, t, base));
+                }
+            }
+        }
+        let Some((_, t, base)) = best else { continue };
+        match out.iter_mut().find(|(o, b)| *b == base && o.stride == t.stride && o.count == t.count && o.start.abs_diff(t.start) < t.stride) {
+            Some((o, _)) => {
+                o.start = o.start.min(t.start);
+                o.last = o.last.max(t.last);
+                o.offsets.extend(t.offsets);
+                o.offsets.sort_unstable();
+                o.offsets.dedup();
+            }
+            None => out.push((t, base)),
+        }
+    }
+    out
+}
+
+/// Rows to add to the list of recognised items: unidentified sections,
+/// offset tables and the entries those tables point to.
+pub fn guesses(d: &[u8], regions: &[Region]) -> Vec<Region> {
+    let runs = runs(d);
+    let covered = covered(regions, &runs);
+    let mut out = Vec::new();
+
+    for (run, fill) in &runs {
+        if *fill == Fill::Empty {
+            continue;
+        }
+        // what is left of this stretch once the recognised items are taken out
+        let mut at = run.start;
+        let inside = covered.iter().filter(|c| c.end > run.start && c.start < run.end);
+        for (taken_start, taken_end) in inside.map(|c| (c.start, c.end)).chain([(run.end, run.end)]) {
+            if taken_start >= at + 64 && !uniform(&d[at..taken_start]) {
+                out.push(guess(at, Some(taken_start - at), UNIDENTIFIED, describe(&d[at..taken_start])));
+            }
+            at = at.max(taken_end);
+        }
+    }
+
+    let known: Vec<usize> = regions.iter().map(|r| r.offset).collect();
+    for (t, base) in resolved(d, tables(d, &covered), &known) {
+        let starts: Vec<usize> = t.offsets.iter().map(|v| base + v).collect();
+        let fresh: Vec<usize> = starts.iter().copied().filter(|s| !covered.iter().any(|c| c.contains(s))).collect();
+        let note = if fresh.is_empty() {
+            format!("its entries are the items listed from {:06X}", starts[0])
+        } else if fresh.len() > MAX_ENTRIES {
+            format!("too many entries to list; the first is at {:06X}", starts[0])
+        } else {
+            "its entries are listed below".to_string()
+        };
+        out.push(guess(t.start, Some(t.last + 4 - t.start), TABLE, format!("{} rows of {} bytes, offsets counted from {base:06X}; {note}", t.count, t.stride)));
+        if fresh.len() > MAX_ENTRIES {
+            continue;
+        }
+        for start in fresh {
+            // an entry ends where the next begins; the last one ends with the data around it
+            let next = starts.iter().copied().find(|&s| s > start);
+            let end = next.unwrap_or_else(|| runs.iter().find(|(r, f)| *f == Fill::Empty && r.start > start).map_or(d.len(), |(r, _)| r.start));
+            let number = starts.iter().position(|&s| s == start).unwrap_or(0) + 1;
+            out.push(guess(start, Some(end - start), ENTRY, format!("entry {number} of the table at {:06X}", t.start)));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn noise(n: usize, mut seed: u32) -> Vec<u8> {
+        (0..n)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                (seed >> 8) as u8
+            })
+            .collect()
+    }
+
+    /// A made-up archive: signature, number of files, a row of (offset, size)
+    /// per file with offsets counted from the number, then the files.
+    fn archive(files: &[Vec<u8>]) -> Vec<u8> {
+        let mut d = b"ARC1".to_vec();
+        d.extend((files.len() as u32).to_le_bytes());
+        let mut at = 4 + files.len() * 8;
+        for f in files {
+            d.extend((at as u32).to_le_bytes());
+            d.extend((f.len() as u32).to_le_bytes());
+            at += f.len();
+        }
+        files.iter().for_each(|f| d.extend(f));
+        d
+    }
+
+    fn rows(found: &[Region], kind: &str) -> Vec<(usize, Option<usize>)> {
+        found.iter().filter(|r| r.kind == kind).map(|r| (r.offset, r.len)).collect()
+    }
+
+    #[test]
+    fn unexplained_sections_are_listed_with_exact_edges() {
+        let mut d = vec![0xFFu8; 0x10000];
+        d[..0x1000].copy_from_slice(&noise(0x1000, 7));
+        let text = b"The quick brown fox jumps over the lazy dog. ".repeat(100);
+        d[0x4003..0x4003 + text.len()].copy_from_slice(&text);
+        let found = guesses(&d, &[]);
+        assert_eq!(rows(&found, UNIDENTIFIED), vec![(0, Some(0x1000)), (0x4003, Some(text.len()))], "{found:?}");
+        assert_eq!((found[0].detail.as_str(), found[1].detail.as_str()), ("looks compressed or encrypted", "looks like text"));
+        // a recognised item takes its part out of the section
+        let known = Region { offset: 0x400, len: Some(0x800), kind: "known", detail: String::new(), unpack: None, guess: false };
+        let found = guesses(&d, &[known]);
+        assert_eq!(rows(&found, UNIDENTIFIED)[..2], [(0, Some(0x400)), (0xC00, Some(0x400))]);
+        assert!(guesses(&vec![0xFFu8; 0x8000], &[]).is_empty());
+        assert!(guesses(&[], &[]).is_empty());
+    }
+
+    #[test]
+    fn an_archive_is_found_by_its_table_of_offsets() {
+        let files: Vec<Vec<u8>> = (0..12).map(|i| noise(200 + i * 37, i as u32 + 1).iter().map(|b| b & 0x3F).collect()).collect();
+        let packed = archive(&files);
+        let mut d = vec![0u8; 0x8000];
+        d[0x2000..0x2000 + packed.len()].copy_from_slice(&packed);
+        let found = guesses(&d, &[]);
+        assert_eq!(rows(&found, UNIDENTIFIED), vec![(0x2000, Some(packed.len()))], "{found:?}");
+        assert!(found[0].detail.ends_with("starts with \"ARC1\""), "{}", found[0].detail);
+        assert_eq!(rows(&found, TABLE), vec![(0x2008, Some(11 * 8 + 4))]);
+        let table = found.iter().find(|r| r.kind == TABLE).unwrap();
+        assert_eq!(table.detail, "12 rows of 8 bytes, offsets counted from 002004; its entries are listed below");
+        let mut at = 0x2004 + 4 + 12 * 8;
+        let want: Vec<(usize, Option<usize>)> = files
+            .iter()
+            .map(|f| {
+                at += f.len();
+                (at - f.len(), Some(f.len()))
+            })
+            .collect();
+        assert_eq!(rows(&found, ENTRY), want);
+        // numbers in front of the table that happen to continue its rise do not hide it
+        d[0x2000..0x2004].copy_from_slice(&1u32.to_le_bytes());
+        d[0x1FF8..0x1FFC].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(rows(&guesses(&d, &[]), ENTRY), want);
+    }
+
+    #[test]
+    fn padding_before_a_round_address_starts_a_new_section() {
+        let mut d = noise(0x6000, 3).iter().map(|b| b & 0x7F).collect::<Vec<u8>>();
+        d[0x2FE0..0x3000].fill(0xFF);
+        d[0x3000..0x3004].copy_from_slice(b"AB\0\0");
+        let found = guesses(&d, &[]);
+        assert_eq!(rows(&found, UNIDENTIFIED), vec![(0, Some(0x3000)), (0x3000, Some(0x3000))], "{found:?}");
+        assert!(found[1].detail.ends_with("starts with \"AB\""));
+    }
+
+    #[test]
+    fn rising_numbers_alone_are_not_a_table() {
+        // a ramp, a table of squares, and random data
+        let mut d = vec![0u8; 0x4000];
+        for i in 0..64usize {
+            d[0x100 + i * 4..0x104 + i * 4].copy_from_slice(&(i as u32 * 12).to_le_bytes());
+            d[0x800 + i * 4..0x804 + i * 4].copy_from_slice(&((i * i) as u32).to_le_bytes());
+        }
+        assert!(rows(&guesses(&d, &[]), TABLE).is_empty());
+        let found = guesses(&noise(2 << 20, 99), &[]);
+        assert_eq!(rows(&found, UNIDENTIFIED), vec![(0, Some(2 << 20))]);
+        assert_eq!(found.len(), 1, "{found:?}");
+    }
+}

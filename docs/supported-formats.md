@@ -101,6 +101,18 @@ and to choose a file name ending:
 
 ## Anything else
 
-Data in a format not listed here shows up on the entropy strip but gets no
-entry in the list. To save it, select the bytes in the Memory tab and use
+Data in a format not listed here is still shown, in grey, as a best guess:
+
+| Entry | What it is |
+|---|---|
+| Unidentified data | A section in no known format, with a note on whether it looks like text, program code, or compressed or encrypted data, and its first letters when they look like a signature |
+| Offset table | Rising numbers at regular steps that point to places in the buffer, as in an archive's list of files. Rows of 4 to 64 bytes with 32-bit offsets in either byte order are found |
+| Table entry | One piece that an offset table points to. It ends where the next entry begins |
+
+A table is reported only when at least two signs agree on what its offsets
+count from: the data starts right behind the table, the number of rows is
+stored in front of it, the entries start with the same bytes, or the entries
+are items the scan recognised.
+
+To save any other range, select the bytes in the Memory tab and use
 **Buffer → Save selection to file**.

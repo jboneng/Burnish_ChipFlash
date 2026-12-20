@@ -1748,7 +1748,13 @@ impl App {
             ui.label("No known formats were recognised in this buffer.");
             ui.weak("The strip above still shows where the data is and how dense it looks. High-entropy areas with no match are usually compressed or encrypted in a format this scan does not know.");
         } else {
-            ui.label(RichText::new(format!("{} recognised", if map.regions.len() == 1 { "1 item".to_string() } else { format!("{} items", map.regions.len()) })).small().color(weak));
+            let guessed = map.regions.iter().filter(|r| r.guess).count();
+            let known = map.regions.len() - guessed;
+            let mut summary = format!("{} recognised", if known == 1 { "1 item".to_string() } else { format!("{known} items") });
+            if guessed > 0 {
+                summary += &format!(", {guessed} more worked out from the shape of the data (shown in grey)");
+            }
+            ui.label(RichText::new(summary).small().color(weak));
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 egui::Grid::new("fwmap_regions").num_columns(5).striped(true).spacing([18.0, 5.0]).show(ui, |ui| {
                     // The buttons come before the details, so long details cannot push them out of view.
@@ -1764,7 +1770,15 @@ impl App {
                             Some(n) => chipdb::human_size_approx(n as u64),
                             None => "-".into(),
                         });
-                        ui.label(r.kind);
+                        if r.guess {
+                            ui.label(RichText::new(r.kind).color(weak)).on_hover_text(match r.kind {
+                                crate::layout::UNIDENTIFIED => "A section in no format this program knows. Its edges and the description are a best guess.",
+                                crate::layout::TABLE => "Rising numbers at regular steps that point to places in the buffer: most likely an archive's list of the files it holds.",
+                                _ => "A piece of data that an offset table points to. It ends where the next entry begins.",
+                            });
+                        } else {
+                            ui.label(r.kind);
+                        }
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             let next = map.regions.iter().map(|o| o.offset).find(|&o| o > r.offset).unwrap_or(map.len);
