@@ -62,3 +62,16 @@ Run the tests with `cargo test`.
 Writing or erasing a chip is permanent. Read the chip and save a backup
 before changing it, and check the chip's supply voltage: a plain CH341A
 board supplies 3.3 V, so 1.8 V parts need a level-shifting adapter.
+
+## License
+
+Copyright (C) 2026 jboneng
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version.
+
+This program is distributed in the hope that it will be useful, but WITHOUT
+ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+FOR A PARTICULAR PURPOSE. See the [LICENSE](LICENSE) file for the full text.
