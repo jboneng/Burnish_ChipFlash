@@ -31,9 +31,24 @@ enum Tab {
     Memory,
     Map,
     Strings,
+    Pixels,
     Bus,
     Wiring,
 }
+
+/// The Pixels tab: which bytes are shown as a picture, and how.
+struct PixelView {
+    start: usize,
+    start_text: String,
+    width: usize,
+    format: crate::pixels::Format,
+    zoom: usize,
+    /// The picture on screen, what it was drawn from, and its number of rows.
+    shown: Option<((u64, usize, usize, crate::pixels::Format), egui::TextureHandle, usize)>,
+}
+
+/// Most rows drawn at once in the Pixels tab.
+const PIXEL_ROWS: usize = 1024;
 
 /// The text found in the buffer, and the filter applied to it.
 struct StringsState {
@@ -169,6 +184,8 @@ enum FileAction {
     ScriptSave,
     /// Save the bytes held in `pending_save`.
     SaveBytes,
+    /// Choose the folder that everything in the firmware map is written to.
+    ExtractFolder,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -226,6 +243,7 @@ pub struct App {
     strings_query: String,
     strings_min: usize,
     strings_words_only: bool,
+    pixels: PixelView,
     pending_save: Option<PendingSave>,
     search: SearchState,
     dialogs: Dialogs,
@@ -239,7 +257,7 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(screenshot: Option<ScreenshotPlan>, open_file: Option<PathBuf>, tab: Option<String>) -> App {
+    pub fn new(screenshot: Option<ScreenshotPlan>, open_file: Option<PathBuf>, tab: Option<String>, pixels: Option<String>) -> App {
         let settings = Settings::load();
         let mut log = Vec::new();
         let (db, note) = load_chip_db(&settings);
@@ -263,6 +281,7 @@ impl App {
             strings_query: String::new(),
             strings_min: 6,
             strings_words_only: true,
+            pixels: PixelView { start: 0, start_text: "000000".into(), width: 256, format: crate::pixels::Format::Rgb565Le, zoom: 1, shown: None },
             pending_save: None,
             search: SearchState::default(),
             dialogs: Dialogs::default(),
@@ -288,10 +307,148 @@ impl App {
             Some("map") => app.tab = Tab::Map,
             Some("bus") => app.tab = Tab::Bus,
             Some("strings") => app.tab = Tab::Strings,
+            Some("pixels") => app.tab = Tab::Pixels,
             Some("wiring") => app.tab = Tab::Wiring,
             _ => {}
         }
+        // `--pixels start:width:format`, with the start in hex
+        if let Some(spec) = pixels {
+            let mut parts = spec.split(':');
+            if let Some(start) = parts.next().and_then(|s| usize::from_str_radix(s, 16).ok()) {
+                app.set_pixel_start(start);
+            }
+            if let Some(width) = parts.next().and_then(|s| s.parse().ok()) {
+                app.pixels.width = usize::clamp(width, 1, 4096);
+            }
+            if let Some(format) = parts.next().and_then(|s| crate::pixels::Format::ALL.into_iter().find(|f| f.key() == s)) {
+                app.pixels.format = format;
+            }
+        }
         app
+    }
+
+    fn set_pixel_start(&mut self, start: usize) {
+        self.pixels.start = start.min(self.buffer.len().saturating_sub(1));
+        self.pixels.start_text = format!("{:06X}", self.pixels.start);
+    }
+
+    /// The Pixels tab: part of the buffer drawn as a picture.
+    fn pixel_view(&mut self, ui: &mut egui::Ui) {
+        use crate::pixels::{guess_width, render, Format};
+        if self.buffer.is_empty() {
+            ui.vertical_centered(|ui| {
+                ui.add_space(ui.available_height() * 0.3);
+                ui.label(RichText::new("Nothing to draw yet").size(20.0).strong());
+                ui.add_space(4.0);
+                ui.weak("Read a chip or open a file, then view any part of it as a picture to find images stored without a file format.");
+            });
+            return;
+        }
+        let len = self.buffer.len();
+        let (mut save, mut guess, mut jump) = (false, false, None);
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Start:");
+            let edit = ui.add(egui::TextEdit::singleline(&mut self.pixels.start_text).font(egui::TextStyle::Monospace).desired_width(70.0)).on_hover_text("Address of the first pixel, in hex.");
+            if edit.changed() {
+                if let Ok(v) = usize::from_str_radix(self.pixels.start_text.trim(), 16) {
+                    self.pixels.start = v.min(len - 1);
+                }
+            }
+            if ui.button("From cursor").on_hover_text("Start at the address selected in the Memory tab.").clicked() {
+                jump = Some(self.hex.cursor);
+            }
+            ui.add_space(8.0);
+            ui.label("Width:");
+            ui.add(egui::DragValue::new(&mut self.pixels.width).range(1..=4096).speed(0.25)).on_hover_text("Pixels per row. Drag, or double-click to type. A wrong width shows as slanted or torn stripes.");
+            if ui.button("Guess width").on_hover_text("Find the width at which each row most resembles the one above it.").clicked() {
+                guess = true;
+            }
+            ui.add_space(8.0);
+            egui::ComboBox::from_id_salt("pixel_format").width(250.0).selected_text(self.pixels.format.label()).show_ui(ui, |ui| {
+                for f in Format::ALL {
+                    ui.selectable_value(&mut self.pixels.format, f, f.label());
+                }
+            });
+            egui::ComboBox::from_id_salt("pixel_zoom").width(50.0).selected_text(format!("{}x", self.pixels.zoom)).show_ui(ui, |ui| {
+                for z in [1usize, 2, 4, 8] {
+                    ui.selectable_value(&mut self.pixels.zoom, z, format!("{z}x"));
+                }
+            });
+        });
+        if let Some(start) = jump {
+            self.set_pixel_start(start);
+        }
+        let (start, format) = (self.pixels.start.min(len - 1), self.pixels.format);
+        if guess {
+            match guess_width(&self.buffer[start..], format) {
+                Some(w) => {
+                    self.pixels.width = w;
+                    self.log(LogKind::Good, format!("Rows of {w} pixels fit the data at {start:06X} best."));
+                }
+                None => self.log(LogKind::Info, format!("No width stands out for the data at {start:06X} in this format. It may not be a plain picture, or the format may be another.")),
+            }
+        }
+        let width = self.pixels.width.max(1);
+        let row = format.row_bytes(width);
+        let key = (buffer_fingerprint(&self.buffer), start, width, format);
+        if !self.pixels.shown.as_ref().is_some_and(|s| s.0 == key) {
+            let (rgba, rows) = render(&self.buffer[start..], width, PIXEL_ROWS, format);
+            let image = egui::ColorImage::from_rgba_unmultiplied([width, rows.max(1)], if rows == 0 { &[0, 0, 0, 255][..] } else { &rgba });
+            let texture = ui.ctx().load_texture("pixels", image, egui::TextureOptions::NEAREST);
+            self.pixels.shown = Some((key, texture, rows));
+        }
+        let Some((_, texture, rows)) = self.pixels.shown.as_ref().map(|s| (s.0, s.1.clone(), s.2)) else { return };
+        let shown_bytes = (rows * row).min(len - start);
+        ui.horizontal(|ui| {
+            if ui.add_enabled(start > 0, egui::Button::new("Earlier").small()).on_hover_text("Move back by what is shown.").clicked() {
+                jump = Some(start.saturating_sub(shown_bytes.max(row)));
+            }
+            if ui.add_enabled(start + shown_bytes < len, egui::Button::new("Later").small()).on_hover_text("Move on by what is shown.").clicked() {
+                jump = Some(start + shown_bytes);
+            }
+            for (label, step) in [("- row", -(row as isize)), ("+ row", row as isize), ("- byte", -1), ("+ byte", 1)] {
+                if ui.add(egui::Button::new(label).small()).on_hover_text("Shift the start to line the picture up.").clicked() {
+                    jump = Some(start.saturating_add_signed(step));
+                }
+            }
+            ui.weak(format!("Showing {start:06X} to {:06X}: {width} x {rows} pixels, {row} bytes per row", start + shown_bytes));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Save PNG...").on_hover_text("Save the picture as shown, without the zoom.").clicked() {
+                    save = true;
+                }
+            });
+        });
+        if let Some(start) = jump {
+            self.set_pixel_start(start);
+        }
+        ui.separator();
+        let zoom = self.pixels.zoom as f32;
+        let mut clicked = None;
+        egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+            let size = Vec2::new(width as f32 * zoom, rows.max(1) as f32 * zoom);
+            let resp = ui.add(egui::Image::new(egui::load::SizedTexture::new(texture.id(), size)).sense(egui::Sense::click()));
+            if let Some(pos) = resp.hover_pos() {
+                let (x, y) = (((pos.x - resp.rect.left()) / zoom) as usize, ((pos.y - resp.rect.top()) / zoom) as usize);
+                let address = start + y * row + (x * row / width).min(row.saturating_sub(1));
+                if address < len {
+                    let resp = resp.on_hover_text_at_pointer(format!("{address:06X}   (column {x}, row {y})\nClick to show in Memory"));
+                    if resp.clicked() {
+                        clicked = Some(address);
+                    }
+                }
+            }
+        });
+        if let Some(address) = clicked {
+            self.hex.goto(address);
+            self.tab = Tab::Memory;
+        }
+        if save {
+            let (rgba, rows) = render(&self.buffer[start..], width, PIXEL_ROWS, format);
+            if rows > 0 {
+                let png = crate::codec::png_encode(width as u32, rows as u32, &rgba);
+                self.save_bytes(png, format!("pixels_{start:06X}_{width}x{rows}.png"), format!("picture from {start:06X}"));
+            }
+        }
     }
 
     fn log(&mut self, kind: LogKind, s: impl Into<String>) {
@@ -516,7 +673,12 @@ impl App {
         if self.pending_file.is_some() {
             return;
         }
+        if action == FileAction::ExtractFolder {
+            self.pending_file = Some((action, platform::spawn_folder_dialog("Choose where to put the folder of extracted files".into())));
+            return;
+        }
         let (save, title, filters, name, ext) = match action {
+            FileAction::ExtractFolder => return,
             FileAction::Open => (
                 false,
                 "Open file",
@@ -617,6 +779,7 @@ impl App {
                     Err(e) => self.console_push(crate::bus::LineKind::Error, format!("Cannot write {}: {e}", path.display())),
                 }
             }
+            FileAction::ExtractFolder => self.extract_all(&path),
             FileAction::SaveBytes => {
                 if let Some(pending) = self.pending_save.take() {
                     match std::fs::write(&path, &pending.data) {
@@ -642,6 +805,27 @@ impl App {
         let Some(state) = &self.fwmap else { return self.buffer.len() };
         let offset = state.map.regions[index].offset;
         state.map.regions.iter().map(|r| r.offset).find(|&o| o > offset).unwrap_or(self.buffer.len())
+    }
+
+    /// Write everything the firmware map lists into a new folder inside `parent`.
+    fn extract_all(&mut self, parent: &std::path::Path) {
+        let Some(state) = &self.fwmap else { return };
+        let name = self.file_name.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "buffer".into());
+        match crate::extract::save_all(&self.buffer, &state.map.regions, parent, &name) {
+            Ok(summary) => {
+                self.log(LogKind::Good, format!("Saved {} items and {} unpacked copies to {}. The file index.txt there lists them.", summary.saved, summary.unpacked, summary.folder.display()));
+                for problem in summary.problems.iter().take(5) {
+                    self.log(LogKind::Error, format!("Not unpacked: {problem}."));
+                }
+                if summary.problems.len() > 5 {
+                    self.log(LogKind::Error, format!("{} more items could not be unpacked.", summary.problems.len() - 5));
+                }
+                if let Err(e) = platform::open_folder(&summary.folder) {
+                    self.log(LogKind::Error, e);
+                }
+            }
+            Err(e) => self.log(LogKind::Error, format!("Saving stopped: {e}.")),
+        }
     }
 
     /// Save a region of the firmware map to a file.
@@ -1537,6 +1721,7 @@ impl App {
             ui.selectable_value(&mut self.tab, Tab::Memory, RichText::new("Memory").size(14.0));
             ui.selectable_value(&mut self.tab, Tab::Map, RichText::new("Map").size(14.0));
             ui.selectable_value(&mut self.tab, Tab::Strings, RichText::new("Strings").size(14.0));
+            ui.selectable_value(&mut self.tab, Tab::Pixels, RichText::new("Pixels").size(14.0));
             if ui.selectable_value(&mut self.tab, Tab::Bus, RichText::new("Bus").size(14.0)).clicked() {
                 self.console.focus = true;
             }
@@ -1593,6 +1778,7 @@ impl App {
             }
             Tab::Map => self.firmware_map(ui),
             Tab::Strings => self.strings_browser(ui),
+            Tab::Pixels => self.pixel_view(ui),
             Tab::Bus => self.bus_console(ui),
             Tab::Wiring => self.wiring(ui),
         }
@@ -1612,9 +1798,13 @@ impl App {
         }
         let fingerprint = buffer_fingerprint(&self.buffer);
         let mut rescan = !self.fwmap.as_ref().is_some_and(|m| m.fingerprint == fingerprint);
+        let mut save_all = false;
         ui.horizontal(|ui| {
             ui.label(RichText::new("Layout of the buffer").strong());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Save all...").on_hover_text("Write every item in the list below to a new folder, with unpacked copies of the compressed ones and an index.").clicked() {
+                    save_all = true;
+                }
                 if ui.button("Rescan").on_hover_text("Scan the buffer again after editing it.").clicked() {
                     rescan = true;
                 }
@@ -1622,6 +1812,9 @@ impl App {
         });
         if rescan {
             self.fwmap = Some(MapState { fingerprint, map: crate::fwmap::analyse(&self.buffer) });
+        }
+        if save_all {
+            self.open_dialog(FileAction::ExtractFolder);
         }
         let Some(state) = &self.fwmap else { return };
         let map = &state.map;

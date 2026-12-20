@@ -105,9 +105,21 @@ Data in a format not listed here is still shown, in grey, as a best guess:
 
 | Entry | What it is |
 |---|---|
-| Unidentified data | A section in no known format, with a note on whether it looks like text, program code, or compressed or encrypted data, and its first letters when they look like a signature |
+| Unidentified data | A section in no known format, with a note on what it looks like (see below), and its first letters when they look like a signature |
 | Offset table | Rising numbers at regular steps that point to places in the buffer, as in an archive's list of files. Rows of 4 to 64 bytes with 32-bit offsets in either byte order are found |
 | Table entry | One piece that an offset table points to. It ends where the next entry begins |
+
+What an unidentified section can be described as:
+
+| Description | How it is told |
+|---|---|
+| Text | Nine in ten bytes are printable |
+| Program code for a named processor | Instructions that end or start nearly every routine are frequent enough. Known: ARM, ARM Thumb, RISC-V, MIPS (either byte order), PowerPC, x86 (32- and 64-bit), 68000, AVR, 8051, 6502 |
+| Table with a record size | Bytes repeat at a regular step of 8 to 256 bytes |
+| Encrypted or strongly compressed | Random-looking, 64 KB or more, byte values spread evenly |
+| Compressed, not encrypted | Random-looking, 64 KB or more, byte values spread unevenly |
+| Compressed or encrypted | Random-looking, but too short to tell which |
+| Program code or data | None of the above |
 
 A table is reported only when at least two signs agree on what its offsets
 count from: the data starts right behind the table, the number of rows is

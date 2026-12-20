@@ -43,8 +43,12 @@ microcontrollers) are shown in search results but marked "not yet supported".
 - Read, write, erase, blank-check and verify
 - Firmware map: shows the layout of a dump at a glance and lists the boot
   images, file systems, compressed data and keys found in it
-- Carve and extract: save any recognised region or hex selection to its own
-  file, and unpack compressed data
+- Carve and extract: save any listed item or hex selection to its own file,
+  unpack compressed data, or save everything to a folder in one go
+- Best guesses for what the scan does not recognise: section edges, the
+  likely processor of program code, tables and their record size
+- Pixels view: show any part of a dump as a picture, to find images stored
+  without a file format
 - Strings browser: lists the readable text in a dump, with a filter
 - Bus console: send raw SPI and I2C commands, scan the I2C bus for devices,
   and save command sequences as scripts
@@ -78,9 +82,17 @@ found in firmware; the full list is in
 in grey, so the list covers the whole buffer:
 
 - **Unidentified data** is a section in no known format. The entry says where
-  it starts and ends, whether it looks like text, program code, or compressed
-  or encrypted data, and shows the first letters when they look like a
-  format's signature.
+  it starts and ends and what it looks like:
+  - text;
+  - program code, with the likely processor (ARM, ARM Thumb, RISC-V, MIPS,
+    PowerPC, x86, 68000, AVR, 8051 or 6502) when its typical instructions
+    are frequent enough;
+  - a table, with the record size when the bytes repeat at a regular step;
+  - compressed or encrypted data. With 64 KB or more, the entry says which
+    is more likely: encryption spreads byte values evenly, most compression
+    leaves them slightly uneven.
+
+  The first letters are shown when they look like a format's signature.
 - **Offset table** is a run of rising numbers that point to places in the
   buffer, which is how most archives list their files. Each piece the table
   points to is listed as a **Table entry** and can be saved on its own.
@@ -96,16 +108,46 @@ button's tooltip says so. Entries holding compressed data the program can
 unpack also have an **Unpack** button that saves the unpacked contents. Open
 the unpacked file to map what is inside it.
 
-For anything the scan does not recognise, select the bytes in the Memory tab
-and use **Buffer → Save selection to file**.
+**Save all** writes every item in the list to a new folder inside the one you
+choose, with unpacked copies of the compressed items and an `index.txt` that
+lists what is where. The folder is named after the file, and an existing
+folder is never written into.
 
-You can also open a dump straight into the map from the command line:
+For any other range, select the bytes in the Memory tab and use
+**Buffer → Save selection to file**.
+
+You can also open a dump straight into the map from the command line, or
+extract everything without opening a window:
 
 ```
 burnish-chipflash --tab map dump.bin
+burnish-chipflash dump.bin --extract output-folder
 ```
 
-`--tab strings` and `--tab bus` work the same way.
+`--tab strings`, `--tab pixels` and `--tab bus` work the same way.
+
+## Pixels view
+
+![The Pixels tab showing a made-up sample picture](docs/pixels.png)
+
+Pictures in firmware are often stored as bare pixels with no file format
+around them, so no scan can find them by signature. The **Pixels** tab draws
+any part of the buffer as a picture. The screenshot shows a made-up sample.
+
+- **Start** is the address of the first pixel. **From cursor** takes the
+  address selected in the Memory tab.
+- **Width** is the number of pixels per row. At a wrong width the picture
+  shows as slanted or torn stripes. **Guess width** finds the width at which
+  each row most resembles the one above it.
+- **Format** is how bytes become pixels: 1 bit, 8 bit grey, 16 bit colour in
+  either byte order, or 24 and 32 bit colour with red or blue first.
+- **Earlier** and **Later** page through the buffer; the row and byte buttons
+  shift the start to line a picture up.
+- Hover over a pixel for its address; click to go there in the Memory tab.
+- **Save PNG** saves what is shown.
+
+Only plain, unpacked pictures show up this way. Pictures that are packed or
+use a colour table need their format worked out first.
 
 ## Bus console
 

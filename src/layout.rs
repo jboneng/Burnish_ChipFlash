@@ -148,23 +148,114 @@ fn signature(d: &[u8]) -> Option<String> {
     (varied && (n >= 4 || padded)).then(|| String::from_utf8_lossy(&d[..n]).into_owned())
 }
 
-fn describe(piece: &[u8]) -> String {
+/// How many times `pattern` occurs at positions that are a multiple of
+/// `step`, counted from the start of the dump (`at` is where `d` begins).
+fn count(d: &[u8], at: usize, step: usize, pattern: &[u8]) -> usize {
+    let first = (step - at % step) % step;
+    (first..d.len().saturating_sub(pattern.len() - 1)).step_by(step).filter(|&i| d[i..].starts_with(pattern)).count()
+}
+
+/// Like `count`, for patterns where `None` stands for any byte.
+fn count_loose(d: &[u8], pattern: &[Option<u8>]) -> usize {
+    d.windows(pattern.len()).filter(|w| w.iter().zip(pattern).all(|(b, p)| p.is_none_or(|p| p == *b))).count()
+}
+
+/// The processor a section of program code is most likely written for.
+/// Each processor has a few instructions that end or start nearly every
+/// routine; the one whose marks are densest wins, if dense enough to rule
+/// out chance.
+pub fn processor(d: &[u8], at: usize) -> Option<&'static str> {
+    let d = &d[..d.len().min(1 << 20)];
+    if d.len() < 2048 {
+        return None;
+    }
+    let kb = d.len() as f32 / 1024.0;
+    let any = None;
+    // (name, marks found, marks per KB that real code reaches)
+    let arm_words = {
+        let first = (4 - at % 4) % 4;
+        let words = (d.len() - first) / 4;
+        let always = (0..words).filter(|w| d[first + w * 4 + 3] >> 4 == 0xE).count();
+        // in ARM code nearly every instruction carries the "always" condition
+        if words > 0 && always * 2 >= words { always } else { 0 }
+    };
+    let candidates: [(&'static str, usize, f32); 12] = [
+        ("ARM", arm_words, 128.0),
+        ("ARM Thumb", count(d, at, 2, &[0x70, 0x47]) + count(d, at, 2, &[0x2D, 0xE9]) / 2, 0.5),
+        ("RISC-V", count(d, at, 2, &[0x82, 0x80]) + count(d, at, 2, &[0x67, 0x80, 0x00, 0x00]), 0.5),
+        ("MIPS, big-endian", count(d, at, 4, &[0x03, 0xE0, 0x00, 0x08]), 0.3),
+        ("MIPS, little-endian", count(d, at, 4, &[0x08, 0x00, 0xE0, 0x03]), 0.3),
+        ("PowerPC", count(d, at, 4, &[0x4E, 0x80, 0x00, 0x20]), 0.3),
+        ("x86, 64-bit", count(d, at, 1, &[0x48, 0x89, 0xE5]) + count(d, at, 1, &[0x48, 0x83, 0xEC]), 0.5),
+        ("x86, 32-bit", count(d, at, 1, &[0x55, 0x8B, 0xEC]) + count(d, at, 1, &[0x55, 0x89, 0xE5]), 0.5),
+        ("68000", count(d, at, 2, &[0x4E, 0x75]), 0.5),
+        ("AVR", count(d, at, 2, &[0x08, 0x95]), 0.5),
+        ("8051", count_loose(d, &[Some(0x90), any, any, Some(0xE0)]) + count_loose(d, &[Some(0x90), any, any, Some(0xF0)]), 1.5),
+        ("6502", count_loose(d, &[Some(0xA9), any, Some(0x8D)]) + count_loose(d, &[Some(0xA9), any, Some(0x85)]), 2.0),
+    ];
+    candidates.iter().map(|&(name, marks, bar)| (name, marks as f32 / kb / bar)).filter(|c| c.1 >= 1.0).max_by(|a, b| a.1.total_cmp(&b.1)).map(|c| c.0)
+}
+
+/// The record length of a table: the step at which bytes most often repeat.
+pub fn record_size(d: &[u8]) -> Option<usize> {
+    let d = &d[..d.len().min(1 << 16)];
+    if d.len() < 512 {
+        return None;
+    }
+    let rate = |lag: usize| d[lag..].iter().zip(d).filter(|(a, b)| a == b).count() as f32 / (d.len() - lag) as f32;
+    let rates: Vec<f32> = (0..=256).map(|lag| if lag < 2 { 0.0 } else { rate(lag) }).collect();
+    let best = rates.iter().copied().fold(0.0, f32::max);
+    let mut sorted = rates[2..].to_vec();
+    sorted.sort_by(f32::total_cmp);
+    let usual = sorted[sorted.len() / 2];
+    // the repeat must stand well clear of what any other step gives
+    if best < 0.3 || best < usual * 1.5 + 0.1 {
+        return None;
+    }
+    let size = rates.iter().position(|&r| r >= best * 0.95)?;
+    (size >= 8 && d.len() >= size * 8).then_some(size)
+}
+
+/// For data that looks random: whether byte values are spread as evenly as
+/// encryption makes them. Compression usually leaves them a little uneven.
+/// `None` when there is too little data to tell.
+pub fn evenly_spread(d: &[u8]) -> Option<bool> {
+    if d.len() < 64 * 1024 {
+        return None;
+    }
+    let mut counts = [0u64; 256];
+    d.iter().for_each(|&b| counts[b as usize] += 1);
+    let expected = d.len() as f64 / 256.0;
+    let unevenness: f64 = counts.iter().map(|&c| (c as f64 - expected).powi(2) / expected).sum();
+    // truly random bytes give about 255 here, and almost never more than 400
+    Some(unevenness < 400.0)
+}
+
+fn describe(piece: &[u8], at: usize) -> String {
     let text = piece.iter().filter(|&&b| (0x20..0x7F).contains(&b) || matches!(b, b'\n' | b'\r' | b'\t')).count();
     let bits = entropy(piece);
     if text * 10 >= piece.len() * 9 {
         return "looks like text".into();
     }
-    let what = if bits >= 7.2 {
-        "looks compressed or encrypted"
-    } else if bits < 3.0 {
-        "repetitive, such as a table or a simple picture"
+    let mut what = if bits >= 7.2 {
+        match evenly_spread(piece) {
+            Some(true) => "looks encrypted or strongly compressed: byte values are spread evenly".to_string(),
+            Some(false) => "looks compressed, not encrypted: byte values are spread unevenly".to_string(),
+            None => "looks compressed or encrypted".to_string(),
+        }
+    } else if let Some(cpu) = processor(piece, at) {
+        format!("looks like program code for {cpu}")
     } else {
-        "looks like program code or data"
+        let base = if bits < 3.0 { "repetitive, such as a table or a simple picture" } else { "looks like program code or data" };
+        match record_size(piece) {
+            Some(n) => format!("{base}; repeats every {n} bytes, as a table of records would"),
+            None => base.to_string(),
+        }
     };
-    match signature(piece) {
-        Some(s) => format!("{what}; starts with \"{s}\""),
-        None => what.into(),
+    if let Some(s) = signature(piece) {
+        what += &format!("; starts with \"{s}\"");
     }
+    what
 }
 
 fn guess(offset: usize, len: Option<usize>, kind: &'static str, detail: String) -> Region {
@@ -326,7 +417,7 @@ pub fn guesses(d: &[u8], regions: &[Region]) -> Vec<Region> {
         let inside = covered.iter().filter(|c| c.end > run.start && c.start < run.end);
         for (taken_start, taken_end) in inside.map(|c| (c.start, c.end)).chain([(run.end, run.end)]) {
             if taken_start >= at + 64 && !uniform(&d[at..taken_start]) {
-                out.push(guess(at, Some(taken_start - at), UNIDENTIFIED, describe(&d[at..taken_start])));
+                out.push(guess(at, Some(taken_start - at), UNIDENTIFIED, describe(&d[at..taken_start], at)));
             }
             at = at.max(taken_end);
         }
@@ -444,6 +535,30 @@ mod tests {
         let found = guesses(&d, &[]);
         assert_eq!(rows(&found, UNIDENTIFIED), vec![(0, Some(0x3000)), (0x3000, Some(0x3000))], "{found:?}");
         assert!(found[1].detail.ends_with("starts with \"AB\""));
+    }
+
+    #[test]
+    fn code_tables_and_random_data_are_told_apart() {
+        // made-up routines: filler, then the instruction each processor ends a routine with
+        let routines = |ending: &[u8], filler: u8| -> Vec<u8> { (0..400).flat_map(|i| [vec![filler ^ (i as u8 & 3); 60], ending.to_vec()].concat()).collect() };
+        assert_eq!(processor(&routines(&[0x67, 0x80, 0x00, 0x00], 0x13), 0), Some("RISC-V"));
+        assert_eq!(processor(&routines(&[0x70, 0x47, 0x00, 0xBF], 0x21), 0), Some("ARM Thumb"));
+        assert_eq!(processor(&routines(&[0x03, 0xE0, 0x00, 0x08], 0x24), 0), Some("MIPS, big-endian"));
+        assert_eq!(processor(&routines(&[0x1E, 0xFF, 0x2F, 0xE1], 0xE5), 0), Some("ARM"));
+        // the same code placed off its alignment is not recognised as that processor
+        assert_eq!(processor(&routines(&[0x67, 0x80, 0x00, 0x00], 0x13), 1), None);
+        assert_eq!(processor(&noise(1 << 18, 5), 0), None);
+        assert_eq!(processor(&vec![0u8; 1 << 16], 0), None);
+
+        let table: Vec<u8> = (0..200u32).flat_map(|i| [b"name".to_vec(), vec![0; 8], (i * 7919).to_le_bytes().to_vec(), noise(8, i + 1)].concat()).collect();
+        assert_eq!(record_size(&table), Some(24));
+        assert_eq!(record_size(&noise(1 << 16, 9)), None);
+        assert_eq!(record_size(b"The quick brown fox jumps over the lazy dog. ".repeat(40).as_slice()).is_some(), true);
+
+        assert_eq!(evenly_spread(&noise(1 << 18, 11)), Some(true));
+        let uneven: Vec<u8> = noise(1 << 18, 12).iter().enumerate().map(|(i, b)| if i % 16 == 0 { b & 0x7F } else { *b }).collect();
+        assert_eq!(evenly_spread(&uneven), Some(false));
+        assert_eq!(evenly_spread(&noise(1000, 1)), None);
     }
 
     #[test]

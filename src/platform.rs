@@ -38,6 +38,31 @@ mod sys {
         pub fn GetOpenFileNameW(ofn: *mut OpenFileName) -> i32;
         pub fn GetSaveFileNameW(ofn: *mut OpenFileName) -> i32;
     }
+
+    #[repr(C)]
+    pub struct BrowseInfo {
+        pub owner: isize,
+        pub root: *const c_void,
+        pub display_name: *mut u16,
+        pub title: *const u16,
+        pub flags: u32,
+        pub callback: *const c_void,
+        pub param: isize,
+        pub image: i32,
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        pub fn SHBrowseForFolderW(info: *mut BrowseInfo) -> *mut c_void;
+        pub fn SHGetPathFromIDListW(item: *const c_void, path: *mut u16) -> i32;
+    }
+
+    #[link(name = "ole32")]
+    extern "system" {
+        pub fn CoInitializeEx(reserved: *const c_void, model: u32) -> i32;
+        pub fn CoUninitialize();
+        pub fn CoTaskMemFree(block: *mut c_void);
+    }
 }
 
 /// A file type filter: (description, patterns separated by `;`).
@@ -209,6 +234,85 @@ fn dialog(save: bool, title: &str, filters: &[Filter], default_name: &str, defau
         Some(1) => Ok(None), // cancelled
         _ => Err(format!("The file dialog failed: {}", String::from_utf8_lossy(&out.stderr).trim())),
     }
+}
+
+#[cfg(windows)]
+fn folder_dialog(title: &str) -> DialogResult {
+    let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut name = vec![0u16; 260];
+    let mut path = vec![0u16; 32768];
+    // The folder window needs the thread set up for the system's component services.
+    let ready = unsafe { sys::CoInitializeEx(std::ptr::null(), 2) } >= 0;
+    let mut info = sys::BrowseInfo {
+        owner: 0,
+        root: std::ptr::null(),
+        display_name: name.as_mut_ptr(),
+        title: title_w.as_ptr(),
+        // file system folders only, resizable window with a "new folder" button
+        flags: 0x0001 | 0x0040,
+        callback: std::ptr::null(),
+        param: 0,
+        image: 0,
+    };
+    let item = unsafe { sys::SHBrowseForFolderW(&mut info) };
+    let ok = !item.is_null() && unsafe { sys::SHGetPathFromIDListW(item, path.as_mut_ptr()) } != 0;
+    unsafe {
+        if !item.is_null() {
+            sys::CoTaskMemFree(item);
+        }
+        if ready {
+            sys::CoUninitialize();
+        }
+    }
+    if !ok {
+        return Ok(None);
+    }
+    let end = path.iter().position(|&c| c == 0).unwrap_or(path.len());
+    Ok(Some(PathBuf::from(String::from_utf16_lossy(&path[..end]))))
+}
+
+#[cfg(target_os = "macos")]
+fn folder_dialog(title: &str) -> DialogResult {
+    let args: Vec<String> = ["-e", "on run argv", "-e", "POSIX path of (choose folder with prompt (item 1 of argv))", "-e", "end run", title].iter().map(|s| s.to_string()).collect();
+    let out = run_helper("osascript", &args)?.ok_or("The folder dialog could not be shown: osascript was not found.")?;
+    if out.status.success() {
+        return Ok(printed_path(&out));
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    if err.contains("-128") {
+        Ok(None) // cancelled
+    } else {
+        Err(format!("The folder dialog failed: {}", err.trim()))
+    }
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+fn folder_dialog(title: &str) -> DialogResult {
+    let zenity = || run_helper("zenity", &["--file-selection".to_string(), "--directory".to_string(), format!("--title={title}")]);
+    let kdialog = || run_helper("kdialog", &["--title".to_string(), title.to_string(), "--getexistingdirectory".to_string(), ".".to_string()]);
+    let kde = std::env::var("XDG_CURRENT_DESKTOP").map(|d| d.to_ascii_uppercase().contains("KDE")).unwrap_or(false);
+    let first = if kde { kdialog()? } else { zenity()? };
+    let out = match first {
+        Some(out) => out,
+        None => match if kde { zenity()? } else { kdialog()? } {
+            Some(out) => out,
+            None => return Err("No folder dialog is available. Install zenity or kdialog and try again.".into()),
+        },
+    };
+    match out.status.code() {
+        Some(0) => Ok(printed_path(&out)),
+        Some(1) => Ok(None), // cancelled
+        _ => Err(format!("The folder dialog failed: {}", String::from_utf8_lossy(&out.stderr).trim())),
+    }
+}
+
+/// Ask for a folder, on its own thread so the window keeps drawing.
+pub fn spawn_folder_dialog(title: String) -> std::sync::mpsc::Receiver<DialogResult> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(folder_dialog(&title));
+    });
+    rx
 }
 
 /// Show a file dialog on its own thread so the window keeps drawing.
