@@ -6,6 +6,7 @@ mod ch341;
 mod chipdb;
 mod codec;
 mod fileio;
+mod fwmap;
 mod hexview;
 mod icons;
 mod ops;
@@ -20,9 +21,17 @@ use std::sync::Arc;
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let mut screenshot = None;
+    // A file named on the command line is opened at start; `--tab` picks the first view.
+    let mut open_file: Option<PathBuf> = None;
+    let mut tab: Option<String> = None;
     let mut i = 1;
     while i < args.len() {
-        if args[i] == "--screenshot" {
+        if args[i] == "--tab" {
+            tab = args.get(i + 1).cloned();
+            i += 1;
+        } else if !args[i].starts_with("--") {
+            open_file = Some(PathBuf::from(&args[i]));
+        } else if args[i] == "--screenshot" {
             let path = args.get(i + 1).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("screenshot.png"));
             screenshot = Some(app::ScreenshotPlan { path, frames: 120, done: Arc::new(AtomicBool::new(false)), requested: false });
             i += 1;
@@ -42,5 +51,5 @@ fn main() -> eframe::Result<()> {
         }
     }
     let options = eframe::NativeOptions { viewport, renderer: eframe::Renderer::Glow, ..Default::default() };
-    eframe::run_native("Burnish ChipFlash", options, Box::new(move |_cc| Ok(Box::new(app::App::new(screenshot)))))
+    eframe::run_native("Burnish ChipFlash", options, Box::new(move |_cc| Ok(Box::new(app::App::new(screenshot, open_file, tab)))))
 }

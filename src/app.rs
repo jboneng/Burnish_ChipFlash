@@ -29,7 +29,57 @@ enum LogKind {
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
     Memory,
+    Map,
     Wiring,
+}
+
+/// The firmware map of the buffer, with the fingerprint of the data it was made from.
+struct MapState {
+    fingerprint: u64,
+    map: crate::fwmap::Map,
+}
+
+/// A cheap fingerprint of the buffer: its length and a spread of sampled
+/// bytes. It notices a new or largely changed buffer, not a single edited byte.
+fn buffer_fingerprint(data: &[u8]) -> u64 {
+    let mut h = 0xCBF2_9CE4_8422_2325u64 ^ data.len() as u64;
+    let step = (data.len() / 4096).max(1);
+    for b in data.iter().step_by(step) {
+        h = (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h
+}
+
+/// Colour stops of the entropy scale, from 0 to 8 bits per byte: one blue
+/// hue that stands out more from the background as entropy rises.
+fn entropy_stops(dark: bool) -> [Color32; 5] {
+    let light_to_dark = [Color32::from_rgb(0xCC, 0xE3, 0xFD), Color32::from_rgb(0x84, 0xB9, 0xF3), Color32::from_rgb(0x33, 0x8C, 0xED), Color32::from_rgb(0x1B, 0x64, 0xBE), Color32::from_rgb(0x0E, 0x3D, 0x7E)];
+    if dark {
+        let mut s = light_to_dark;
+        s.reverse();
+        s
+    } else {
+        light_to_dark
+    }
+}
+
+fn entropy_color(entropy: f32, dark: bool) -> Color32 {
+    let stops = entropy_stops(dark);
+    let t = (entropy / 8.0).clamp(0.0, 1.0) * (stops.len() - 1) as f32;
+    let i = (t as usize).min(stops.len() - 2);
+    let f = t - i as f32;
+    let mix = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * f).round() as u8;
+    let (a, b) = (stops[i], stops[i + 1]);
+    Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
+}
+
+/// Neutral colour for parts of the dump that hold no data.
+fn empty_color(dark: bool) -> Color32 {
+    if dark {
+        Color32::from_rgb(0x38, 0x38, 0x38)
+    } else {
+        Color32::from_rgb(0xDD, 0xDD, 0xDD)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -121,6 +171,7 @@ pub struct App {
     programmer: Presence,
     last_probe: Option<Instant>,
     tab: Tab,
+    fwmap: Option<MapState>,
     search: SearchState,
     dialogs: Dialogs,
     pending_file: Option<(FileAction, Receiver<platform::DialogResult>)>,
@@ -133,7 +184,7 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(screenshot: Option<ScreenshotPlan>) -> App {
+    pub fn new(screenshot: Option<ScreenshotPlan>, open_file: Option<PathBuf>, tab: Option<String>) -> App {
         let settings = Settings::load();
         let mut log = Vec::new();
         let (db, note) = load_chip_db(&settings);
@@ -151,6 +202,7 @@ impl App {
             programmer: Presence::Absent,
             last_probe: None,
             tab: Tab::Memory,
+            fwmap: None,
             search: SearchState::default(),
             dialogs: Dialogs::default(),
             pending_file: None,
@@ -167,6 +219,14 @@ impl App {
                     app.select_chip(i);
                 }
             }
+        }
+        if let Some(path) = open_file {
+            app.open_file(path);
+        }
+        match tab.as_deref() {
+            Some("map") => app.tab = Tab::Map,
+            Some("wiring") => app.tab = Tab::Wiring,
+            _ => {}
         }
         app
     }
@@ -997,6 +1057,7 @@ impl App {
     fn central(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.tab, Tab::Memory, RichText::new("Memory").size(14.0));
+            ui.selectable_value(&mut self.tab, Tab::Map, RichText::new("Map").size(14.0));
             ui.selectable_value(&mut self.tab, Tab::Wiring, RichText::new("Wiring").size(14.0));
             if let Some(id) = &self.detected_id {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1048,7 +1109,186 @@ impl App {
                     self.hex.ui(ui, &mut self.buffer, per_row, &theme);
                 }
             }
+            Tab::Map => self.firmware_map(ui),
             Tab::Wiring => self.wiring(ui),
+        }
+    }
+
+    /// The Map tab: an entropy strip of the whole buffer and a list of the
+    /// known formats found in it.
+    fn firmware_map(&mut self, ui: &mut egui::Ui) {
+        if self.buffer.is_empty() {
+            ui.vertical_centered(|ui| {
+                ui.add_space(ui.available_height() * 0.3);
+                ui.label(RichText::new("Nothing to map yet").size(20.0).strong());
+                ui.add_space(4.0);
+                ui.weak("Read a chip or open a file, and its layout is shown here.");
+            });
+            return;
+        }
+        let fingerprint = buffer_fingerprint(&self.buffer);
+        let mut rescan = !self.fwmap.as_ref().is_some_and(|m| m.fingerprint == fingerprint);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Layout of the buffer").strong());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Rescan").on_hover_text("Scan the buffer again after editing it.").clicked() {
+                    rescan = true;
+                }
+            });
+        });
+        if rescan {
+            self.fwmap = Some(MapState { fingerprint, map: crate::fwmap::analyse(&self.buffer) });
+        }
+        let Some(state) = &self.fwmap else { return };
+        let map = &state.map;
+        let dark = self.settings.dark;
+        let text = ui.visuals().text_color();
+        let weak = ui.visuals().weak_text_color();
+        let mono = egui::FontId::monospace(11.5);
+        let mut jump: Option<usize> = None;
+        let digits = if map.len > 1 << 24 { 8 } else { 6 };
+
+        // ---- entropy strip, with a lane of marks above it for the regions found
+        ui.add_space(4.0);
+        let width = ui.available_width();
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 58.0), egui::Sense::click());
+        let lane = egui::Rect::from_min_max(rect.min, egui::pos2(rect.right(), rect.top() + 8.0));
+        let strip = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.top() + 10.0), egui::pos2(rect.right(), rect.bottom() - 14.0));
+        let columns = strip.width().floor().max(1.0) as usize;
+        let block_of = |column: usize| (column * map.blocks.len() / columns).min(map.blocks.len().saturating_sub(1));
+        let x_of = |offset: usize| strip.left() + strip.width() * (offset as f32 / map.len.max(1) as f32);
+        {
+            let p = ui.painter();
+            // Runs of columns with the same colour are drawn as one rectangle.
+            let mut run_start = 0usize;
+            let mut run_color: Option<Color32> = None;
+            for column in 0..=columns {
+                let color = (column < columns && !map.blocks.is_empty()).then(|| {
+                    let (a, b) = (block_of(column), block_of((column + 1).min(columns)).max(block_of(column) + 1).min(map.blocks.len()));
+                    let slice = &map.blocks[a..b];
+                    if slice.iter().all(|k| k.empty) {
+                        empty_color(dark)
+                    } else {
+                        let filled: Vec<f32> = slice.iter().filter(|k| !k.empty).map(|k| k.entropy).collect();
+                        entropy_color(filled.iter().sum::<f32>() / filled.len() as f32, dark)
+                    }
+                });
+                if color != run_color {
+                    if let Some(c) = run_color {
+                        p.rect_filled(egui::Rect::from_min_max(egui::pos2(strip.left() + run_start as f32, strip.top()), egui::pos2(strip.left() + column as f32, strip.bottom())), 0.0, c);
+                    }
+                    run_start = column;
+                    run_color = color;
+                }
+            }
+            for r in &map.regions {
+                let x = x_of(r.offset);
+                p.line_segment([egui::pos2(x, lane.top()), egui::pos2(x, lane.bottom())], Stroke::new(1.5, text));
+            }
+            // where the hex view's cursor is
+            let cx = x_of(self.hex.cursor.min(map.len.saturating_sub(1)));
+            p.line_segment([egui::pos2(cx, strip.top() - 2.0), egui::pos2(cx, strip.bottom() + 2.0)], Stroke::new(1.5, ACCENT));
+            for quarter in 0..=4usize {
+                let offset = (map.len as u64 * quarter as u64 / 4) as usize;
+                let align = match quarter {
+                    0 => egui::Align2::LEFT_BOTTOM,
+                    4 => egui::Align2::RIGHT_BOTTOM,
+                    _ => egui::Align2::CENTER_BOTTOM,
+                };
+                p.text(egui::pos2(x_of(offset), rect.bottom()), align, format!("{offset:0digits$X}"), mono.clone(), weak);
+            }
+        }
+        if let Some(pos) = resp.hover_pos().filter(|p| strip.x_range().contains(p.x)) {
+            let column = ((pos.x - strip.left()) as usize).min(columns - 1);
+            let index = block_of(column);
+            if let Some(block) = map.blocks.get(index) {
+                let start = index * map.block_size;
+                let end = (start + map.block_size).min(map.len);
+                // regions that begin within a few pixels of the pointer
+                let reach = (map.len / columns.max(1)) * 3;
+                let near: Vec<&crate::fwmap::Region> = map.regions.iter().filter(|r| r.offset + reach >= start && r.offset < end + reach).take(4).collect();
+                let class = map.class_of(block).label();
+                if resp.clicked() {
+                    jump = Some(near.first().map(|r| r.offset).unwrap_or(start));
+                }
+                resp.on_hover_ui_at_pointer(|ui| {
+                    ui.label(RichText::new(format!("{start:0digits$X} - {:0digits$X}", end - 1)).monospace().strong());
+                    if block.empty {
+                        ui.label(class);
+                    } else {
+                        ui.label(format!("{class}: {:.1} of 8 bits per byte", block.entropy));
+                    }
+                    for r in &near {
+                        ui.label(format!("{} at {:0digits$X}", r.kind, r.offset));
+                    }
+                    ui.weak("Click to show this place in Memory.");
+                });
+            }
+        }
+
+        // ---- legend and shares
+        ui.add_space(4.0);
+        let shares = map.shares();
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let swatch = |ui: &mut egui::Ui, paint: &dyn Fn(&egui::Painter, egui::Rect), w: f32| {
+                let (r, _) = ui.allocate_exact_size(Vec2::new(w, 12.0), egui::Sense::hover());
+                paint(ui.painter(), r);
+            };
+            swatch(ui, &|p, r| { p.rect_filled(r, 2.0, empty_color(dark)); }, 14.0);
+            ui.label(RichText::new(format!("Empty (all FF or 00) {:.0}%", shares[0] * 100.0)).small());
+            ui.add_space(10.0);
+            ui.label(RichText::new("Entropy: low").small().color(weak));
+            swatch(
+                ui,
+                &|p, r| {
+                    let steps = 24;
+                    for s in 0..steps {
+                        let x0 = r.left() + r.width() * s as f32 / steps as f32;
+                        let x1 = r.left() + r.width() * (s + 1) as f32 / steps as f32;
+                        p.rect_filled(egui::Rect::from_min_max(egui::pos2(x0, r.top()), egui::pos2(x1, r.bottom())), 0.0, entropy_color(8.0 * (s as f32 + 0.5) / steps as f32, dark));
+                    }
+                },
+                96.0,
+            );
+            ui.label(RichText::new("high").small().color(weak));
+            ui.add_space(10.0);
+            ui.label(RichText::new(format!("Repetitive or text {:.0}%  ·  Code or data {:.0}%  ·  Compressed or encrypted {:.0}%", shares[1] * 100.0, shares[2] * 100.0, shares[3] * 100.0)).small());
+        });
+        ui.add_space(4.0);
+        ui.separator();
+
+        // ---- regions found
+        if map.regions.is_empty() {
+            ui.add_space(8.0);
+            ui.label("No known formats were recognised in this buffer.");
+            ui.weak("The strip above still shows where the data is and how dense it looks. High-entropy areas with no match are usually compressed or encrypted in a format this scan does not know.");
+        } else {
+            ui.label(RichText::new(format!("{} recognised", if map.regions.len() == 1 { "1 item".to_string() } else { format!("{} items", map.regions.len()) })).small().color(weak));
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                egui::Grid::new("fwmap_regions").num_columns(4).striped(true).spacing([18.0, 5.0]).show(ui, |ui| {
+                    for h in ["Offset", "Size", "Type", "Details"] {
+                        ui.label(RichText::new(h).small().strong().color(weak));
+                    }
+                    ui.end_row();
+                    for r in &map.regions {
+                        if ui.link(RichText::new(format!("{:0digits$X}", r.offset)).monospace()).on_hover_text("Show in Memory").clicked() {
+                            jump = Some(r.offset);
+                        }
+                        ui.label(match r.len {
+                            Some(n) => chipdb::human_size_approx(n as u64),
+                            None => "-".into(),
+                        });
+                        ui.label(r.kind);
+                        ui.label(&r.detail);
+                        ui.end_row();
+                    }
+                });
+            });
+        }
+        if let Some(offset) = jump {
+            self.hex.goto(offset.min(self.buffer.len().saturating_sub(1)));
+            self.tab = Tab::Memory;
         }
     }
 

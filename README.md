@@ -41,11 +41,49 @@ microcontrollers) are shown in search results but marked "not yet supported".
   before it causes a bad read or write
 - Automatic backup of the chip before every write or erase
 - Read, write, erase, blank-check and verify
+- Firmware map: shows the layout of a dump at a glance and lists the boot
+  images, file systems, compressed data and keys found in it
 - Hex editor with find, fill and go-to
 - Opens binary and Intel HEX files; saves either format
 - Status register view and write for SPI flash
 - Wiring help for the selected chip
 - Light and dark themes
+
+## Firmware map
+
+![The Map tab showing a sample router firmware image](docs/firmware-map.png)
+
+The **Map** tab describes whatever is in the buffer, whether it was read from
+a chip or opened from a file. The screenshot shows a made-up sample image.
+
+**Entropy strip.** The whole buffer is drawn as one strip. Grey parts are
+empty (all `FF` or all `00`). The rest is shaded by entropy, which is how
+random the bytes look: repetitive data and text score low, program code and
+tables sit in the middle, and compressed or encrypted data scores highest.
+Hover for the address range and value; click to jump there in the Memory tab.
+
+**Recognised formats.** Below the strip is a list of what the scan found, with
+offset, size and details. Click an offset to go to it. The scan knows:
+
+| Kind | Formats |
+|---|---|
+| Boot | U-Boot images (with checksum check), U-Boot environment, U-Boot and Linux version text, device trees, TRX images, Android boot images |
+| File systems | SquashFS, JFFS2, UBI, CramFS, ROMFS |
+| Compressed data | gzip, LZMA, XZ, bzip2, Zstandard, LZ4, ZIP |
+| PC firmware | UEFI firmware volumes, Intel flash descriptor |
+| Programs | ELF, PE |
+| Other | PEM keys and certificates, GPT partition tables, SQLite databases, PNG, JPEG and GIF images |
+
+The scan looks for known signatures and checks headers where the format allows
+it. It does not unpack anything, and a vendor's own format will show up only
+as high-entropy data with no entry in the list. After editing the buffer by
+hand, press **Rescan**.
+
+You can also open a dump straight into the map from the command line:
+
+```
+burnish-chipflash --tab map dump.bin
+```
 
 ## Safety features
 

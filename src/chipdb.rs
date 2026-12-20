@@ -199,6 +199,17 @@ pub fn human_size(size: u64) -> String {
 /// Chip list compiled into the program so it works without any extra files.
 const EMBEDDED_CHIP_LIST: &[u8] = include_bytes!("../assets/chiplist.dat");
 
+/// A size rounded for reading, such as "1.4 MB"; exact for small values.
+pub fn human_size_approx(size: u64) -> String {
+    if size >= 1 << 20 {
+        format!("{:.1} MB", size as f64 / (1u64 << 20) as f64)
+    } else if size >= 1024 {
+        format!("{:.1} KB", size as f64 / 1024.0)
+    } else {
+        format!("{size} bytes")
+    }
+}
+
 pub struct ChipDb {
     pub chips: Vec<Chip>,
     pub source: String,
