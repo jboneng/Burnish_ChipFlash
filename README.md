@@ -3,6 +3,8 @@
 A desktop tool for reading, writing, erasing and verifying memory chips with a
 CH341A USB programmer. Written in Rust with [egui](https://github.com/emilk/egui).
 
+![Burnish ChipFlash main window with a Puya P25Q64H flash chip selected](docs/screenshot.png)
+
 ## What it supports
 
 | Chip family | Examples |
