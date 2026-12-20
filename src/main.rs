@@ -1,0 +1,44 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+mod ch341;
+mod chipdb;
+mod codec;
+mod fileio;
+mod hexview;
+mod icons;
+mod ops;
+mod platform;
+
+use eframe::egui;
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
+fn main() -> eframe::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    let mut screenshot = None;
+    let mut i = 1;
+    while i < args.len() {
+        if args[i] == "--screenshot" {
+            let path = args.get(i + 1).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("screenshot.png"));
+            screenshot = Some(app::ScreenshotPlan { path, frames: 120, done: Arc::new(AtomicBool::new(false)), requested: false });
+            i += 1;
+        }
+        i += 1;
+    }
+
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Burnish ChipFlash")
+        .with_inner_size([1180.0, 760.0])
+        .with_min_inner_size([900.0, 560.0]);
+    if screenshot.is_some() {
+        viewport = viewport.with_active(false);
+        #[cfg(windows)]
+        {
+            viewport = viewport.with_window_level(egui::WindowLevel::AlwaysOnBottom);
+        }
+    }
+    let options = eframe::NativeOptions { viewport, renderer: eframe::Renderer::Glow, ..Default::default() };
+    eframe::run_native("Burnish ChipFlash", options, Box::new(move |_cc| Ok(Box::new(app::App::new(screenshot)))))
+}

@@ -1,0 +1,20 @@
+[package]
+name = "burnish-chipflash"
+version = "0.1.0"
+edition = "2021"
+description = "Memory chip programmer for CH341A USB adapters"
+repository = "https://github.com/jboneng/Burnish_ChipFlash"
+
+[[bin]]
+name = "burnish-chipflash"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+
+[profile.dev]
+opt-level = 1

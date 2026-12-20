@@ -1,0 +1,1552 @@
+//! The main window.
+
+use crate::ch341::{self, I2cSpeed, Presence, UsbAccess};
+use crate::chipdb::{self, ChipDb, Family};
+use crate::hexview::{HexView, Theme};
+use crate::icons::{self, Icon};
+use crate::ops::{self, Job, Msg, Outcome, WriteSteps};
+use crate::platform::{self, Settings};
+use eframe::egui::{self, Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Stroke, Vec2};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
+use std::sync::Arc;
+use std::time::Instant;
+
+const ACCENT: Color32 = Color32::from_rgb(56, 189, 248);
+const GOOD: Color32 = Color32::from_rgb(74, 222, 128);
+const WARN: Color32 = Color32::from_rgb(250, 204, 21);
+const BAD: Color32 = Color32::from_rgb(248, 113, 113);
+
+#[derive(Clone, Copy, PartialEq)]
+enum LogKind {
+    Info,
+    Good,
+    Warn,
+    Error,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Memory,
+    Wiring,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum JobKind {
+    Detect,
+    Read,
+    Write,
+    Erase,
+    Blank,
+    Verify,
+    Status,
+    Unprotect,
+}
+
+impl JobKind {
+    fn label(self) -> &'static str {
+        match self {
+            JobKind::Detect => "Detect",
+            JobKind::Read => "Read",
+            JobKind::Write => "Write",
+            JobKind::Erase => "Erase",
+            JobKind::Blank => "Blank check",
+            JobKind::Verify => "Verify",
+            JobKind::Status => "Status register",
+            JobKind::Unprotect => "Unprotect",
+        }
+    }
+}
+
+struct Running {
+    kind: JobKind,
+    rx: Receiver<Msg>,
+    cancel: Arc<AtomicBool>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum FileAction {
+    Open,
+    Save,
+    ChipList,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Confirm {
+    Write,
+    Erase,
+    Unprotect,
+}
+
+#[derive(Default)]
+struct SearchState {
+    open: bool,
+    query: String,
+    results: Vec<usize>,
+    selected: Option<usize>,
+    only_supported: bool,
+    title: Option<String>,
+    focus: bool,
+}
+
+#[derive(Default)]
+struct Dialogs {
+    goto: Option<String>,
+    find: Option<(String, bool)>,
+    fill: Option<(String, String, String)>,
+    sreg: Option<Vec<u8>>,
+    about: bool,
+    driver: bool,
+    crc: Option<String>,
+}
+
+pub struct ScreenshotPlan {
+    pub path: PathBuf,
+    pub frames: u32,
+    pub done: Arc<AtomicBool>,
+    pub requested: bool,
+}
+
+pub struct App {
+    db: ChipDb,
+    chip: Option<usize>,
+    buffer: Vec<u8>,
+    file_name: Option<PathBuf>,
+    hex: HexView,
+    settings: Settings,
+    log: Vec<(LogKind, String)>,
+    job: Option<Running>,
+    progress: Option<(f32, String)>,
+    programmer: Presence,
+    last_probe: Option<Instant>,
+    tab: Tab,
+    search: SearchState,
+    dialogs: Dialogs,
+    pending_file: Option<(FileAction, Receiver<Option<PathBuf>>)>,
+    confirm: Option<Confirm>,
+    i2c_pins: u8,
+    detected_id: Option<String>,
+    screenshot: Option<ScreenshotPlan>,
+    frame_count: u32,
+    theme_applied: Option<bool>,
+}
+
+impl App {
+    pub fn new(screenshot: Option<ScreenshotPlan>) -> App {
+        let settings = Settings::load();
+        let mut log = Vec::new();
+        let (db, note) = load_chip_db(&settings);
+        log.push((LogKind::Info, note));
+        let mut app = App {
+            db,
+            chip: None,
+            buffer: Vec::new(),
+            file_name: None,
+            hex: HexView::default(),
+            settings,
+            log,
+            job: None,
+            progress: None,
+            programmer: Presence::Absent,
+            last_probe: None,
+            tab: Tab::Memory,
+            search: SearchState::default(),
+            dialogs: Dialogs::default(),
+            pending_file: None,
+            confirm: None,
+            i2c_pins: 0,
+            detected_id: None,
+            screenshot,
+            frame_count: 0,
+            theme_applied: None,
+        };
+        if app.settings.load_last_chip {
+            if let Some(name) = app.settings.last_chip.clone() {
+                if let Some(i) = app.db.chips.iter().position(|c| c.name == name) {
+                    app.select_chip(i);
+                }
+            }
+        }
+        app
+    }
+
+    fn log(&mut self, kind: LogKind, s: impl Into<String>) {
+        self.log.push((kind, s.into()));
+        if self.log.len() > 2000 {
+            self.log.drain(..500);
+        }
+    }
+
+    fn chip(&self) -> Option<&chipdb::Chip> {
+        self.chip.map(|i| &self.db.chips[i])
+    }
+
+    fn select_chip(&mut self, i: usize) {
+        self.chip = Some(i);
+        let c = &self.db.chips[i];
+        let size = c.size as usize;
+        let msg = format!(
+            "Selected {} ({}, {}, {} V){}",
+            c.display_name(),
+            c.family.label(),
+            c.size_text(),
+            c.vcc,
+            if c.supported() { "" } else { " - not yet supported" }
+        );
+        self.settings.last_chip = Some(c.name.clone());
+        if self.buffer.len() < size {
+            self.buffer.resize(size, 0xFF);
+        } else if self.buffer.len() > size && self.file_name.is_none() {
+            self.buffer.truncate(size);
+        }
+        self.log(LogKind::Info, msg);
+    }
+
+    fn busy(&self) -> bool {
+        self.job.is_some()
+    }
+
+    fn start(&mut self, kind: JobKind, job: Job) {
+        if self.busy() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cx = ops::Context {
+            tx,
+            cancel: cancel.clone(),
+            skip_ff: self.settings.skip_ff,
+            i2c_speed: I2cSpeed::ALL[self.settings.i2c_speed as usize & 3],
+            i2c_pins: self.i2c_pins,
+            usb_access: UsbAccess::from_code(self.settings.usb_access),
+        };
+        self.log(LogKind::Info, format!("{} started.", kind.label()));
+        std::thread::spawn(move || ops::run(job, cx));
+        self.progress = Some((0.0, kind.label().to_string()));
+        self.job = Some(Running { kind, rx, cancel });
+    }
+
+    fn poll_job(&mut self) {
+        let Some(job) = &self.job else { return };
+        let kind = job.kind;
+        let mut done = None;
+        let mut msgs = Vec::new();
+        while let Ok(m) = job.rx.try_recv() {
+            msgs.push(m);
+        }
+        for m in msgs {
+            match m {
+                Msg::Log(s) => {
+                    let k = if s.starts_with("Warning") { LogKind::Warn } else { LogKind::Info };
+                    self.log(k, s);
+                }
+                Msg::Progress(f, s) => self.progress = Some((f, s)),
+                Msg::Done(r) => done = Some(r),
+            }
+        }
+        if let Some(r) = done {
+            self.job = None;
+            self.progress = None;
+            match r {
+                Err(e) => self.log(LogKind::Error, format!("{} failed: {e}", kind.label())),
+                Ok(outcome) => {
+                    self.log(LogKind::Good, format!("{} done.", kind.label()));
+                    self.handle_outcome(outcome);
+                }
+            }
+        }
+    }
+
+    fn handle_outcome(&mut self, outcome: Outcome) {
+        match outcome {
+            Outcome::Nothing => {}
+            Outcome::Data(d) => {
+                self.buffer = d;
+                self.file_name = None;
+                self.hex.goto(0);
+            }
+            Outcome::Status(s) => self.dialogs.sreg = Some(s),
+            Outcome::Detected { id, i2c } => {
+                if !id.is_empty() {
+                    let hex: String = id.iter().map(|b| format!("{b:02X}")).collect();
+                    self.detected_id = Some(hex.clone());
+                    let matches = self.db.find_by_id(&id);
+                    match matches.len() {
+                        0 => self.log(LogKind::Warn, format!("ID {hex} is not in the chip list. Pick the chip manually with Search.")),
+                        1 => self.select_chip(matches[0]),
+                        n => {
+                            self.log(LogKind::Info, format!("ID {hex} matches {n} chips. Choose one."));
+                            self.search.open = true;
+                            self.search.results = matches;
+                            self.search.selected = None;
+                            self.search.title = Some(format!("Chips with ID {hex}"));
+                        }
+                    }
+                } else if !i2c.is_empty() {
+                    let list = i2c.iter().map(|a| format!("0x{a:02X}")).collect::<Vec<_>>().join(", ");
+                    self.log(LogKind::Info, format!("I2C memory answered at {list}. I2C chips cannot report their size: choose the 24Cxx type with Search."));
+                    self.search.open = true;
+                    self.search.query = "24c".into();
+                    self.search.title = None;
+                    self.search.results = self.db.search("24c").into_iter().filter(|&i| self.db.chips[i].family == Family::I2c).collect();
+                } else {
+                    self.log(LogKind::Warn, "No chip answered. Check that the chip is seated correctly (pin 1 orientation) and the adapter matches it.");
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ actions
+
+    fn job_chip(&mut self) -> Option<chipdb::Chip> {
+        match self.chip() {
+            None => {
+                self.log(LogKind::Warn, "Select a chip first (Detect or Search).");
+                None
+            }
+            Some(c) if !c.supported() => {
+                let msg = format!("{} is listed but not yet supported by this version.", c.display_name());
+                self.log(LogKind::Warn, msg);
+                None
+            }
+            Some(c) => Some(c.clone()),
+        }
+    }
+
+    fn write_steps(&self) -> WriteSteps {
+        WriteSteps {
+            unprotect: self.settings.write_unprotect,
+            erase: self.settings.write_erase,
+            blank_check: self.settings.write_blank,
+            write: true,
+            verify: self.settings.write_verify,
+        }
+    }
+
+    fn do_action(&mut self, kind: JobKind) {
+        match kind {
+            JobKind::Detect => self.start(kind, Job::Detect),
+            JobKind::Status => self.start(kind, Job::ReadStatus),
+            _ => {
+                let Some(chip) = self.job_chip() else { return };
+                let job = match kind {
+                    JobKind::Read => Job::Read(chip),
+                    JobKind::Write => {
+                        if self.buffer.len() > chip.size as usize {
+                            self.log(LogKind::Warn, format!("The buffer is larger than the chip; only the first {} will be written.", chip.size_text()));
+                        }
+                        Job::Write { chip, data: self.buffer.clone(), steps: self.write_steps() }
+                    }
+                    JobKind::Erase => Job::Erase(chip),
+                    JobKind::Blank => Job::BlankCheck(chip),
+                    JobKind::Verify => Job::Verify { chip, data: self.buffer.clone() },
+                    JobKind::Unprotect => Job::Unprotect(chip),
+                    _ => return,
+                };
+                self.start(kind, job);
+            }
+        }
+    }
+
+    fn open_dialog(&mut self, action: FileAction) {
+        if self.pending_file.is_some() {
+            return;
+        }
+        let (save, title, filters, name, ext) = match action {
+            FileAction::Open => (
+                false,
+                "Open file",
+                vec![("Memory dumps (*.bin;*.hex;*.rom;*.eep)", "*.bin;*.hex;*.rom;*.eep;*.ihx"), ("All files", "*.*")],
+                String::new(),
+                "bin",
+            ),
+            FileAction::Save => {
+                let name = self
+                    .file_name
+                    .as_ref()
+                    .and_then(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().to_string())
+                    .or_else(|| self.chip().map(|c| format!("{}.bin", c.display_name())))
+                    .unwrap_or_else(|| "dump.bin".into());
+                (true, "Save buffer", vec![("Binary file (*.bin)", "*.bin"), ("Intel HEX (*.hex)", "*.hex"), ("All files", "*.*")], name, "bin")
+            }
+            FileAction::ChipList => (false, "Load chip list", vec![("Chip list (*.dat;*.xml)", "*.dat;*.xml"), ("All files", "*.*")], String::new(), "dat"),
+        };
+        let rx = platform::spawn_dialog(
+            save,
+            title.into(),
+            filters.into_iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(),
+            name,
+            ext.into(),
+        );
+        self.pending_file = Some((action, rx));
+    }
+
+    fn poll_file_dialog(&mut self) {
+        let Some((action, rx)) = &self.pending_file else { return };
+        let action = *action;
+        let Ok(result) = rx.try_recv() else { return };
+        self.pending_file = None;
+        let Some(path) = result else { return };
+        match action {
+            FileAction::Open => self.open_file(path),
+            FileAction::Save => match crate::fileio::save(&path, &self.buffer) {
+                Ok(()) => {
+                    self.log(LogKind::Good, format!("Saved {} bytes to {}", self.buffer.len(), path.display()));
+                    self.settings.add_recent(path.clone());
+                    self.file_name = Some(path);
+                }
+                Err(e) => self.log(LogKind::Error, e),
+            },
+            FileAction::ChipList => match ChipDb::load_file(&path) {
+                Ok(db) => {
+                    let n = db.chips.len();
+                    self.db = db;
+                    self.chip = None;
+                    self.settings.chip_list = Some(path);
+                    self.log(LogKind::Good, format!("Chip list loaded: {n} chips."));
+                }
+                Err(e) => self.log(LogKind::Error, format!("Could not load the chip list: {e}")),
+            },
+        }
+    }
+
+    fn open_file(&mut self, path: PathBuf) {
+        match crate::fileio::load(&path) {
+            Ok(mut data) => {
+                let size = self.chip().map(|c| c.size as usize);
+                self.log(LogKind::Good, format!("Opened {} ({} bytes)", path.display(), data.len()));
+                if let Some(size) = size {
+                    if data.len() < size {
+                        data.resize(size, 0xFF);
+                    } else if data.len() > size {
+                        self.log(LogKind::Warn, "The file is larger than the selected chip.");
+                    }
+                }
+                self.buffer = data;
+                self.hex.goto(0);
+                self.settings.add_recent(path.clone());
+                self.file_name = Some(path);
+            }
+            Err(e) => self.log(LogKind::Error, e),
+        }
+    }
+
+    fn new_buffer(&mut self) {
+        let size = self.chip().map(|c| c.size as usize).unwrap_or(0);
+        self.buffer = vec![0xFF; size];
+        self.file_name = None;
+        self.hex.goto(0);
+        self.log(LogKind::Info, "New empty buffer.");
+    }
+
+    // ------------------------------------------------------------ UI pieces
+
+    fn apply_theme(&mut self, ctx: &egui::Context) {
+        if self.theme_applied == Some(self.settings.dark) {
+            return;
+        }
+        self.theme_applied = Some(self.settings.dark);
+        let dark = self.settings.dark;
+        let mut v = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
+        v.selection.bg_fill = ACCENT.gamma_multiply(if dark { 0.45 } else { 0.6 });
+        v.hyperlink_color = ACCENT;
+        let radius = CornerRadius::same(6);
+        v.widgets.noninteractive.corner_radius = radius;
+        v.widgets.inactive.corner_radius = radius;
+        v.widgets.hovered.corner_radius = radius;
+        v.widgets.active.corner_radius = radius;
+        v.widgets.open.corner_radius = radius;
+        v.window_corner_radius = CornerRadius::same(10);
+        if dark {
+            v.panel_fill = Color32::from_rgb(24, 26, 31);
+            v.window_fill = Color32::from_rgb(30, 33, 39);
+            v.extreme_bg_color = Color32::from_rgb(17, 19, 23);
+            v.faint_bg_color = Color32::from_rgb(32, 35, 42);
+            v.widgets.inactive.weak_bg_fill = Color32::from_rgb(40, 44, 52);
+            v.widgets.inactive.bg_fill = Color32::from_rgb(40, 44, 52);
+        } else {
+            v.panel_fill = Color32::from_rgb(244, 245, 248);
+            v.extreme_bg_color = Color32::WHITE;
+        }
+        ctx.set_visuals(v);
+        ctx.all_styles_mut(|s| {
+            s.spacing.item_spacing = Vec2::new(8.0, 6.0);
+            s.spacing.button_padding = Vec2::new(10.0, 5.0);
+            s.spacing.interact_size.y = 26.0;
+        });
+    }
+
+    fn card<R>(&self, ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+        let v = ui.visuals().clone();
+        Frame::new()
+            .fill(v.faint_bg_color)
+            .stroke(Stroke::new(1.0, v.widgets.noninteractive.bg_stroke.color))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new(title).small().strong().color(v.weak_text_color()));
+                ui.add_space(2.0);
+                add(ui)
+            })
+            .inner
+    }
+
+    fn menu_bar(&mut self, ui: &mut egui::Ui) {
+        egui::MenuBar::new().ui(ui, |ui| {
+            ui.menu_button("File", |ui| {
+                if ui.button("New buffer").clicked() {
+                    self.new_buffer();
+                    ui.close();
+                }
+                if ui.button("Open file...").clicked() {
+                    self.open_dialog(FileAction::Open);
+                    ui.close();
+                }
+                if ui.add_enabled(!self.buffer.is_empty(), egui::Button::new("Save as...")).clicked() {
+                    self.open_dialog(FileAction::Save);
+                    ui.close();
+                }
+                ui.menu_button("Recent files", |ui| {
+                    if self.settings.recent.is_empty() {
+                        ui.weak("No recent files");
+                    }
+                    for p in self.settings.recent.clone() {
+                        if ui.button(p.display().to_string()).clicked() {
+                            self.open_file(p);
+                            ui.close();
+                        }
+                    }
+                });
+                ui.separator();
+                if ui.button("Exit").clicked() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+            ui.menu_button("Chip", |ui| {
+                let busy = self.busy();
+                if ui.button("Search chip list...").clicked() {
+                    self.open_search(None);
+                    ui.close();
+                }
+                if ui.add_enabled(!busy, egui::Button::new("Detect")).clicked() {
+                    self.do_action(JobKind::Detect);
+                    ui.close();
+                }
+                ui.separator();
+                for (k, label) in [
+                    (JobKind::Read, "Read"),
+                    (JobKind::Write, "Write..."),
+                    (JobKind::Erase, "Erase..."),
+                    (JobKind::Blank, "Blank check"),
+                    (JobKind::Verify, "Verify"),
+                ] {
+                    if ui.add_enabled(!busy, egui::Button::new(label)).clicked() {
+                        self.request(k);
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                if ui.add_enabled(!busy, egui::Button::new("Remove write protection...")).clicked() {
+                    self.request(JobKind::Unprotect);
+                    ui.close();
+                }
+                if ui.add_enabled(!busy, egui::Button::new("Status register...")).clicked() {
+                    self.do_action(JobKind::Status);
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("Load chip list file...").clicked() {
+                    self.open_dialog(FileAction::ChipList);
+                    ui.close();
+                }
+            });
+            ui.menu_button("Buffer", |ui| {
+                let has = !self.buffer.is_empty();
+                if ui.add_enabled(has, egui::Button::new("Go to address...")).clicked() {
+                    self.dialogs.goto = Some(String::new());
+                    ui.close();
+                }
+                if ui.add_enabled(has, egui::Button::new("Find...")).clicked() {
+                    self.dialogs.find = Some((String::new(), true));
+                    ui.close();
+                }
+                if ui.add_enabled(has, egui::Button::new("Fill...")).clicked() {
+                    self.dialogs.fill = Some(("FF".into(), "0".into(), format!("{:X}", self.buffer.len().saturating_sub(1))));
+                    ui.close();
+                }
+                if ui.add_enabled(has, egui::Button::new("Clear (fill with FF)")).clicked() {
+                    self.buffer.iter_mut().for_each(|b| *b = 0xFF);
+                    self.log(LogKind::Info, "Buffer cleared.");
+                    ui.close();
+                }
+                if ui.add_enabled(has, egui::Button::new("Swap high and low bytes")).clicked() {
+                    for pair in self.buffer.chunks_exact_mut(2) {
+                        pair.swap(0, 1);
+                    }
+                    self.log(LogKind::Info, "Swapped byte order of every 16-bit word.");
+                    ui.close();
+                }
+                ui.separator();
+                if ui.add_enabled(has, egui::Button::new("Copy selection as hex")).clicked() {
+                    self.copy_selection(ui.ctx());
+                    ui.close();
+                }
+                if ui.add_enabled(has, egui::Button::new("Select all")).clicked() {
+                    self.hex.anchor = Some(0);
+                    self.hex.cursor = self.buffer.len() - 1;
+                    ui.close();
+                }
+                ui.separator();
+                if ui.add_enabled(has, egui::Button::new("CRC32 checksum")).clicked() {
+                    let crc = crate::codec::crc32(&self.buffer);
+                    self.dialogs.crc = Some(format!("{crc:08X}"));
+                    self.log(LogKind::Info, format!("CRC32 of buffer: {crc:08X}"));
+                    ui.close();
+                }
+            });
+            ui.menu_button("Options", |ui| {
+                ui.checkbox(&mut self.settings.skip_ff, "Skip empty (FF) pages when writing");
+                ui.menu_button("I2C bus speed", |ui| {
+                    for (i, s) in I2cSpeed::ALL.iter().enumerate() {
+                        ui.radio_value(&mut self.settings.i2c_speed, i as u8, s.label());
+                    }
+                });
+                ui.menu_button("USB access", |ui| {
+                    for a in UsbAccess::ALL {
+                        ui.radio_value(&mut self.settings.usb_access, a.code(), a.label());
+                    }
+                });
+                ui.menu_button("Bytes per row", |ui| {
+                    ui.radio_value(&mut self.settings.bytes_per_row, 16, "16");
+                    ui.radio_value(&mut self.settings.bytes_per_row, 32, "32");
+                });
+                ui.separator();
+                ui.checkbox(&mut self.settings.load_last_chip, "Load last chip on start");
+                ui.checkbox(&mut self.settings.keep_history, "Remember recent files");
+                ui.checkbox(&mut self.settings.dark, "Dark theme");
+            });
+            ui.menu_button("Help", |ui| {
+                if ui.button("Wiring for the selected chip").clicked() {
+                    self.tab = Tab::Wiring;
+                    ui.close();
+                }
+                if ui.button("USB access...").clicked() {
+                    self.dialogs.driver = true;
+                    ui.close();
+                }
+                if ui.button("About").clicked() {
+                    self.dialogs.about = true;
+                    ui.close();
+                }
+            });
+        });
+    }
+
+    fn request(&mut self, kind: JobKind) {
+        match kind {
+            JobKind::Write => self.confirm = Some(Confirm::Write),
+            JobKind::Erase => self.confirm = Some(Confirm::Erase),
+            JobKind::Unprotect => self.confirm = Some(Confirm::Unprotect),
+            k => self.do_action(k),
+        }
+        if self.confirm.is_some() && self.job_chip().is_none() {
+            self.confirm = None;
+        }
+    }
+
+    fn copy_selection(&mut self, ctx: &egui::Context) {
+        let (a, b) = self.hex.selection();
+        if b >= self.buffer.len() {
+            return;
+        }
+        let text = self.buffer[a..=b].iter().map(|x| format!("{x:02X}")).collect::<Vec<_>>().join(" ");
+        ctx.copy_text(text);
+        self.log(LogKind::Info, format!("Copied {} bytes.", b - a + 1));
+    }
+
+    fn open_search(&mut self, title: Option<String>) {
+        self.search.open = true;
+        self.search.title = title;
+        self.search.focus = true;
+        self.search.results = self.db.search(&self.search.query);
+    }
+
+    fn toolbar(&mut self, ui: &mut egui::Ui) {
+        let busy = self.busy();
+        let has_chip = self.chip().is_some_and(|c| c.supported());
+        let spi = self.chip().is_some_and(|c| c.family.is_spi() && c.supported());
+        let has_buf = !self.buffer.is_empty();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let h = 34.0;
+            if icons::button(ui, Icon::New, "New", true, h).on_hover_text("New empty buffer").clicked() {
+                self.new_buffer();
+            }
+            if icons::button(ui, Icon::Open, "Open", true, h).on_hover_text("Open a file into the buffer (Ctrl+O)").clicked() {
+                self.open_dialog(FileAction::Open);
+            }
+            if icons::button(ui, Icon::Save, "Save", has_buf, h).on_hover_text("Save the buffer to a file (Ctrl+S)").clicked() {
+                self.open_dialog(FileAction::Save);
+            }
+            ui.separator();
+            if icons::button(ui, Icon::Detect, "Detect", !busy, h).on_hover_text("Read the chip ID and pick it from the list").clicked() {
+                self.do_action(JobKind::Detect);
+            }
+            if icons::button(ui, Icon::Read, "Read", !busy && has_chip, h).on_hover_text("Read the chip into the buffer").clicked() {
+                self.do_action(JobKind::Read);
+            }
+            if icons::button(ui, Icon::Write, "Write", !busy && has_chip, h)
+                .on_hover_text("Write the buffer to the chip, using the write steps chosen on the left")
+                .clicked()
+            {
+                self.request(JobKind::Write);
+            }
+            if icons::button(ui, Icon::Erase, "Erase", !busy && has_chip, h).on_hover_text("Erase the whole chip").clicked() {
+                self.request(JobKind::Erase);
+            }
+            ui.separator();
+            if icons::button(ui, Icon::Blank, "Blank check", !busy && has_chip, h).on_hover_text("Check that the chip is empty").clicked() {
+                self.do_action(JobKind::Blank);
+            }
+            if icons::button(ui, Icon::Verify, "Verify", !busy && has_chip, h).on_hover_text("Compare the chip with the buffer").clicked() {
+                self.do_action(JobKind::Verify);
+            }
+            ui.separator();
+            if icons::button(ui, Icon::Unlock, "Unprotect", !busy && spi, h).on_hover_text("Clear the block-protection bits of an SPI chip").clicked() {
+                self.request(JobKind::Unprotect);
+            }
+            if icons::button(ui, Icon::Status, "Status", !busy, h).on_hover_text("Read and edit the SPI status registers").clicked() {
+                self.do_action(JobKind::Status);
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if busy && icons::button_colored(ui, Icon::Stop, "Cancel", true, h, Some(BAD.gamma_multiply(0.85))).clicked() {
+                    if let Some(j) = &self.job {
+                        j.cancel.store(true, Ordering::Relaxed);
+                    }
+                }
+            });
+        });
+    }
+
+    fn side_panel(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(8.0);
+        let chip = self.chip().cloned();
+        self.card(ui, "CHIP", |ui| match &chip {
+            None => {
+                ui.label(RichText::new("No chip selected").size(16.0).strong());
+                ui.weak("Use Detect to read the chip ID, or Search to pick it from the list.");
+            }
+            Some(c) => {
+                ui.label(RichText::new(c.display_name()).size(18.0).strong().color(ACCENT));
+                if let Some(cm) = &c.comment {
+                    ui.weak(cm.trim_matches(|ch| ch == '(' || ch == ')'));
+                }
+                ui.add_space(4.0);
+                egui::Grid::new("chip_grid").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
+                    let row = |ui: &mut egui::Ui, k: &str, v: String| {
+                        ui.weak(k);
+                        ui.label(v);
+                        ui.end_row();
+                    };
+                    row(ui, "Type", c.family.label().into());
+                    row(ui, "Maker", c.brand.clone());
+                    row(ui, "Size", if c.size >= 1024 { format!("{} ({} bytes)", c.size_text(), c.size) } else { c.size_text() });
+                    row(ui, "Page", c.page_text());
+                    row(ui, "Voltage", format!("{} V", c.vcc));
+                    if c.id.is_some() {
+                        row(ui, "ID", c.id_text());
+                    }
+                    if let Some(kb) = c.block_erase_kb {
+                        row(ui, "Block erase", format!("{kb} KB"));
+                    }
+                    if c.dies > 1 {
+                        row(ui, "Dies", c.dies.to_string());
+                    }
+                    if c.family == Family::Microwire {
+                        row(ui, "Organization", format!("{} bit", c.microwire_word_bits()));
+                    }
+                });
+                ui.add_space(4.0);
+                if c.supported() {
+                    icons::label(ui, Icon::Dot, GOOD, RichText::new("Supported").color(GOOD).small());
+                } else {
+                    icons::label(ui, Icon::Dot, WARN, RichText::new("Not yet supported in this version").color(WARN).small());
+                }
+                if c.vcc.starts_with("1.8") {
+                    icons::label(ui, Icon::Warning, WARN, RichText::new("1.8 V chip: use a 1.8 V adapter").color(WARN).small());
+                }
+            }
+        });
+        ui.add_space(6.0);
+        let busy = self.busy();
+        ui.columns(2, |cols| {
+            let w = cols[0].available_width();
+            if icons::button_wide(&mut cols[0], Icon::Search, "Search", true, 30.0, w).clicked() {
+                self.open_search(None);
+            }
+            if icons::button_wide(&mut cols[1], Icon::Detect, "Detect", !busy, 30.0, w).clicked() {
+                self.do_action(JobKind::Detect);
+            }
+        });
+        ui.add_space(6.0);
+
+        if chip.as_ref().is_some_and(|c| c.family.is_i2c() && c.addr_type != Some(0)) {
+            let pins = self.i2c_pins;
+            let mut toggle = None;
+            self.card(ui, "I2C DEVICE ADDRESS", |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    for b in ["1", "0", "1", "0"] {
+                        ui.add_enabled(false, egui::Button::new(b).min_size(Vec2::new(24.0, 24.0)));
+                    }
+                    for bit in (0..3).rev() {
+                        let on = pins & (1 << bit) != 0;
+                        if ui
+                            .add(egui::Button::new(if on { "1" } else { "0" }).selected(on).min_size(Vec2::new(24.0, 24.0)))
+                            .on_hover_text(format!("Address pin A{bit}"))
+                            .clicked()
+                        {
+                            toggle = Some(bit);
+                        }
+                    }
+                });
+                ui.weak(format!("Address 0x{:02X}. Set A2-A0 to match how the chip's address pins are wired.", 0x50 | pins));
+            });
+            if let Some(bit) = toggle {
+                self.i2c_pins ^= 1 << bit;
+            }
+            ui.add_space(6.0);
+        }
+
+        let mut s = self.settings.clone();
+        self.card(ui, "WRITE STEPS", |ui| {
+            ui.checkbox(&mut s.write_unprotect, "Remove protection first");
+            ui.checkbox(&mut s.write_erase, "Erase before writing");
+            ui.checkbox(&mut s.write_blank, "Blank check after erase");
+            ui.checkbox(&mut s.write_verify, "Verify after writing");
+            ui.checkbox(&mut s.skip_ff, "Skip empty (FF) pages");
+        });
+        self.settings = s;
+        ui.add_space(6.0);
+
+        let presence = self.programmer;
+        let mut show_driver = false;
+        let speed = I2cSpeed::ALL[self.settings.i2c_speed as usize & 3].label();
+        let access = UsbAccess::from_code(self.settings.usb_access).label();
+        self.card(ui, "PROGRAMMER", |ui| {
+            ui.horizontal(|ui| {
+                let (c, t) = match presence {
+                    Presence::VendorDriver => (GOOD, "CH341A connected (chip maker's driver)"),
+                    Presence::RawUsb => (GOOD, "CH341A connected (raw USB)"),
+                    Presence::Absent => (BAD, "CH341A not found"),
+                };
+                icons::label(ui, Icon::Dot, c, t);
+            });
+            if presence == Presence::Absent {
+                ui.weak("Plug in the programmer. It works with the chip maker's CH341 driver, the WinUSB driver, or libusb.");
+            }
+            ui.weak(format!("USB access: {access}"));
+            ui.weak(format!("I2C speed: {speed}"));
+            if ui.link("About USB access").clicked() {
+                show_driver = true;
+            }
+        });
+        if show_driver {
+            self.dialogs.driver = true;
+        }
+    }
+
+    fn bottom_panel(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Log").strong());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.small_button("Clear").clicked() {
+                    self.log.clear();
+                }
+                if ui.small_button("Copy").clicked() {
+                    let text = self.log.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>().join("\n");
+                    ui.ctx().copy_text(text);
+                }
+            });
+        });
+        Frame::new()
+            .fill(ui.visuals().extreme_bg_color)
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::same(6))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
+                    for (k, s) in &self.log {
+                        let c = match k {
+                            LogKind::Info => ui.visuals().text_color(),
+                            LogKind::Good => GOOD,
+                            LogKind::Warn => WARN,
+                            LogKind::Error => BAD,
+                        };
+                        ui.label(RichText::new(s).monospace().size(12.5).color(c));
+                    }
+                });
+            });
+    }
+
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            if let Some((f, what)) = &self.progress {
+                ui.add(
+                    egui::ProgressBar::new(*f)
+                        .desired_width(260.0)
+                        .desired_height(16.0)
+                        .text(format!("{what}  {:.0}%", f * 100.0))
+                        .fill(ACCENT.gamma_multiply(0.8)),
+                );
+            } else {
+                ui.weak("Ready");
+            }
+            ui.separator();
+            let name = self
+                .file_name
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "(no file)".into());
+            ui.weak(format!("File: {name}"));
+            ui.separator();
+            ui.weak(format!("Buffer: {}", chipdb::human_size(self.buffer.len() as u64)));
+            if !self.buffer.is_empty() {
+                ui.separator();
+                let (a, b) = self.hex.selection();
+                if b > a {
+                    ui.weak(format!("Selection: {a:06X}-{b:06X} ({} bytes)", b - a + 1));
+                } else {
+                    ui.weak(format!("Address: {a:06X}"));
+                }
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let supported = self.db.chips.iter().filter(|c| c.supported()).count();
+                ui.weak(format!("{} chips in list, {supported} supported", self.db.chips.len()));
+            });
+        });
+    }
+
+    fn central(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.tab, Tab::Memory, RichText::new("Memory").size(14.0));
+            ui.selectable_value(&mut self.tab, Tab::Wiring, RichText::new("Wiring").size(14.0));
+            if let Some(id) = &self.detected_id {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.weak(format!("Last detected ID: {id}"));
+                });
+            }
+        });
+        ui.separator();
+        match self.tab {
+            Tab::Memory => {
+                if self.buffer.is_empty() {
+                    let mut action = None;
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(ui.available_height() * 0.3);
+                        ui.label(RichText::new("The buffer is empty").size(20.0).strong());
+                        ui.add_space(4.0);
+                        ui.weak("Select a chip, read it, or open a file to see its contents here.");
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            let w = 400.0;
+                            ui.add_space((ui.available_width() - w).max(0.0) / 2.0);
+                            if icons::button(ui, Icon::Detect, "Detect chip", true, 32.0).clicked() {
+                                action = Some(0);
+                            }
+                            if icons::button(ui, Icon::Search, "Search chip", true, 32.0).clicked() {
+                                action = Some(1);
+                            }
+                            if icons::button(ui, Icon::Open, "Open file", true, 32.0).clicked() {
+                                action = Some(2);
+                            }
+                        });
+                    });
+                    match action {
+                        Some(0) => self.do_action(JobKind::Detect),
+                        Some(1) => self.open_search(None),
+                        Some(2) => self.open_dialog(FileAction::Open),
+                        _ => {}
+                    }
+                } else {
+                    let dark = self.settings.dark;
+                    let theme = Theme {
+                        accent: ACCENT,
+                        text: ui.visuals().strong_text_color(),
+                        dim: ui.visuals().weak_text_color().gamma_multiply(0.8),
+                        addr: if dark { Color32::from_rgb(125, 140, 170) } else { Color32::from_rgb(90, 105, 135) },
+                        stripe: if dark { Color32::from_rgba_unmultiplied(255, 255, 255, 5) } else { Color32::from_rgba_unmultiplied(0, 0, 0, 8) },
+                    };
+                    let per_row = self.settings.bytes_per_row;
+                    self.hex.ui(ui, &mut self.buffer, per_row, &theme);
+                }
+            }
+            Tab::Wiring => self.wiring(ui),
+        }
+    }
+
+    fn wiring(&mut self, ui: &mut egui::Ui) {
+        let fam = self.chip().map(|c| c.family);
+        let (title, pins, note): (&str, [&str; 8], &str) = match fam {
+            Some(f) if f.is_i2c() => (
+                "24xx I2C EEPROM",
+                ["A0", "A1", "A2", "GND", "SDA", "SCL", "WP", "VCC"],
+                "Place the chip in the 24xx side of the socket, pin 1 towards the lever. Tie WP to GND to allow writing.",
+            ),
+            Some(Family::Microwire) => (
+                "93xx Microwire EEPROM",
+                ["CS", "SK", "DI", "DO", "GND", "ORG", "NC", "VCC"],
+                "Use the 93xx adapter. For 8-bit mode join ORG (pin 6) to GND (pin 5); leave ORG open for 16-bit mode, then choose the matching chip variant.",
+            ),
+            _ => (
+                "25xx SPI Flash / EEPROM",
+                ["CS", "DO", "WP", "GND", "DI", "CLK", "HOLD", "VCC"],
+                "Place the chip in the 25xx side of the socket, pin 1 towards the lever. 1.8 V chips need a voltage adapter.",
+            ),
+        };
+        ui.add_space(10.0);
+        ui.label(RichText::new(title).size(18.0).strong());
+        ui.weak(note);
+        ui.add_space(16.0);
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width().min(520.0), 260.0), egui::Sense::hover());
+        let p = ui.painter();
+        let body = egui::Rect::from_center_size(rect.center(), Vec2::new(150.0, 200.0));
+        let strong = ui.visuals().strong_text_color();
+        p.rect_filled(body, 10.0, if self.settings.dark { Color32::from_rgb(45, 49, 58) } else { Color32::from_rgb(60, 64, 72) });
+        p.circle_filled(body.left_top() + Vec2::new(22.0, 22.0), 7.0, Color32::from_rgb(110, 115, 125));
+        let font = egui::FontId::proportional(14.0);
+        let mono = egui::FontId::monospace(13.0);
+        for i in 0..4 {
+            let y = body.top() + 34.0 + i as f32 * 44.0;
+            let lp = egui::Rect::from_min_size(egui::pos2(body.left() - 26.0, y - 7.0), Vec2::new(26.0, 14.0));
+            let rp = egui::Rect::from_min_size(egui::pos2(body.right(), y - 7.0), Vec2::new(26.0, 14.0));
+            p.rect_filled(lp, 2.0, Color32::from_rgb(190, 195, 205));
+            p.rect_filled(rp, 2.0, Color32::from_rgb(190, 195, 205));
+            p.text(egui::pos2(lp.left() - 10.0, y), egui::Align2::RIGHT_CENTER, pins[i], font.clone(), strong);
+            p.text(egui::pos2(rp.right() + 10.0, y), egui::Align2::LEFT_CENTER, pins[7 - i], font.clone(), strong);
+            p.text(egui::pos2(body.left() + 12.0, y), egui::Align2::LEFT_CENTER, format!("{}", i + 1), mono.clone(), Color32::from_gray(200));
+            p.text(egui::pos2(body.right() - 12.0, y), egui::Align2::RIGHT_CENTER, format!("{}", 8 - i), mono.clone(), Color32::from_gray(200));
+        }
+        let name = self.chip().map(|c| c.display_name().to_string()).unwrap_or_else(|| "chip".into());
+        p.text(body.center(), egui::Align2::CENTER_CENTER, name, egui::FontId::proportional(13.0), Color32::from_gray(230));
+    }
+
+    // ------------------------------------------------------------ dialogs
+
+    fn dialogs(&mut self, ctx: &egui::Context) {
+        self.search_window(ctx);
+
+        if let Some(c) = self.confirm {
+            let chip = self.chip().map(|c| c.display_name().to_string()).unwrap_or_default();
+            let (title, text, go) = match c {
+                Confirm::Write => ("Write chip", format!("Write the buffer to {chip}? The chosen write steps will run (erase, write, verify...)."), "Write"),
+                Confirm::Erase => ("Erase chip", format!("Erase all data on {chip}? This cannot be undone."), "Erase"),
+                Confirm::Unprotect => ("Remove protection", format!("Clear the protection bits of {chip}?"), "Remove"),
+            };
+            let mut close = false;
+            let mut run = false;
+            egui::Modal::new(egui::Id::NULL.with("confirm")).show(ctx, |ui| {
+                ui.set_width(380.0);
+                ui.heading(title);
+                ui.add_space(6.0);
+                ui.label(text);
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ui.add(egui::Button::new(RichText::new(go).color(Color32::WHITE)).fill(ACCENT.gamma_multiply(0.75))).clicked() {
+                        run = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+            });
+            if run {
+                self.confirm = None;
+                self.do_action(match c {
+                    Confirm::Write => JobKind::Write,
+                    Confirm::Erase => JobKind::Erase,
+                    Confirm::Unprotect => JobKind::Unprotect,
+                });
+            } else if close {
+                self.confirm = None;
+            }
+        }
+
+        if let Some(mut text) = self.dialogs.goto.take() {
+            let mut open = true;
+            let mut go = None;
+            egui::Window::new("Go to address").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+                ui.label("Address (hex):");
+                let r = ui.text_edit_singleline(&mut text);
+                r.request_focus();
+                if ui.button("Go").clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                    go = usize::from_str_radix(text.trim().trim_start_matches("0x"), 16).ok();
+                }
+            });
+            if let Some(a) = go {
+                let a = a.min(self.buffer.len().saturating_sub(1));
+                self.hex.goto(a);
+                self.hex.focused = true;
+            } else if open {
+                self.dialogs.goto = Some(text);
+            }
+        }
+
+        if let Some((mut text, mut as_hex)) = self.dialogs.find.take() {
+            let mut open = true;
+            let mut find = false;
+            egui::Window::new("Find").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut as_hex, true, "Hex bytes");
+                    ui.radio_value(&mut as_hex, false, "Text");
+                });
+                let r = ui.text_edit_singleline(&mut text);
+                if ui.button("Find next").clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                    find = true;
+                }
+            });
+            if find {
+                let needle: Option<Vec<u8>> = if as_hex {
+                    let clean: String = text.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+                    if clean.len() % 2 == 0 && !clean.is_empty() {
+                        Some((0..clean.len()).step_by(2).map(|i| u8::from_str_radix(&clean[i..i + 2], 16).unwrap()).collect())
+                    } else {
+                        None
+                    }
+                } else if !text.is_empty() {
+                    Some(text.as_bytes().to_vec())
+                } else {
+                    None
+                };
+                match needle {
+                    None => self.log(LogKind::Warn, "Enter something to find (hex: pairs of digits)."),
+                    Some(n) => {
+                        let start = (self.hex.cursor + 1).min(self.buffer.len());
+                        let pos = find_bytes(&self.buffer[start..], &n).map(|p| p + start).or_else(|| find_bytes(&self.buffer, &n));
+                        match pos {
+                            Some(p) => {
+                                self.hex.goto(p);
+                                self.hex.anchor = Some(p);
+                                self.hex.cursor = p + n.len() - 1;
+                                self.log(LogKind::Info, format!("Found at 0x{p:06X}."));
+                            }
+                            None => self.log(LogKind::Warn, "Not found."),
+                        }
+                    }
+                }
+            }
+            if open {
+                self.dialogs.find = Some((text, as_hex));
+            }
+        }
+
+        if let Some((mut val, mut from, mut to)) = self.dialogs.fill.take() {
+            let mut open = true;
+            let mut apply = false;
+            egui::Window::new("Fill buffer").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+                egui::Grid::new("fill").num_columns(2).show(ui, |ui| {
+                    ui.label("Value (hex)");
+                    ui.text_edit_singleline(&mut val);
+                    ui.end_row();
+                    ui.label("From (hex)");
+                    ui.text_edit_singleline(&mut from);
+                    ui.end_row();
+                    ui.label("To (hex)");
+                    ui.text_edit_singleline(&mut to);
+                    ui.end_row();
+                });
+                if ui.button("Fill").clicked() {
+                    apply = true;
+                }
+            });
+            let mut keep = open;
+            if apply {
+                let p = |s: &str| usize::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok();
+                match (u8::from_str_radix(val.trim(), 16).ok(), p(&from), p(&to)) {
+                    (Some(v), Some(a), Some(b)) if a <= b && b < self.buffer.len() => {
+                        self.buffer[a..=b].iter_mut().for_each(|x| *x = v);
+                        self.log(LogKind::Info, format!("Filled 0x{a:X}-0x{b:X} with {v:02X}."));
+                        keep = false;
+                    }
+                    _ => self.log(LogKind::Warn, "Check the fill value and range."),
+                }
+            }
+            if keep {
+                self.dialogs.fill = Some((val, from, to));
+            }
+        }
+
+        if let Some(mut regs) = self.dialogs.sreg.take() {
+            let mut open = true;
+            let mut write: Option<Vec<u8>> = None;
+            let mut reread = false;
+            regs.resize(3, 0);
+            egui::Window::new("Status registers").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+                let names: [[&str; 8]; 3] = [
+                    ["BUSY", "WEL", "BP0", "BP1", "BP2", "BP3/TB", "BP4/SEC", "SRP0"],
+                    ["SRP1", "QE", "S10", "LB1", "LB2", "LB3", "CMP", "SUS"],
+                    ["S16", "S17", "WPS", "S19", "S20", "DRV0", "DRV1", "S23"],
+                ];
+                for (r, reg) in regs.iter_mut().enumerate() {
+                    ui.label(RichText::new(format!("SR{} = {:02X}", r + 1, reg)).monospace().strong());
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        for bit in (0..8).rev() {
+                            let mut on = *reg & (1 << bit) != 0;
+                            if ui.toggle_value(&mut on, RichText::new(names[r][bit]).small()).on_hover_text(format!("bit {bit}")).changed() {
+                                *reg ^= 1 << bit;
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
+                ui.weak("Not every chip has all three registers; unknown bits read as their raw value.");
+                ui.horizontal(|ui| {
+                    if ui.button("Read again").clicked() {
+                        reread = true;
+                    }
+                    if ui.button("Write SR1").clicked() {
+                        write = Some(vec![regs[0]]);
+                    }
+                    if ui.button("Write SR1 + SR2").clicked() {
+                        write = Some(vec![regs[0], regs[1]]);
+                    }
+                });
+            });
+            if open && !reread {
+                self.dialogs.sreg = Some(regs);
+            }
+            if reread {
+                self.do_action(JobKind::Status);
+            }
+            if let Some(w) = write {
+                self.start(JobKind::Status, Job::WriteStatus(w));
+            }
+        }
+
+        if let Some(crc) = self.dialogs.crc.clone() {
+            let mut open = true;
+            let len = self.buffer.len();
+            egui::Window::new("CRC32").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+                ui.label(RichText::new(&crc).monospace().size(22.0).strong());
+                ui.weak(format!("over {len} bytes of the buffer"));
+                if ui.button("Copy").clicked() {
+                    ui.ctx().copy_text(crc.clone());
+                }
+            });
+            if !open {
+                self.dialogs.crc = None;
+            }
+        }
+
+        if self.dialogs.driver {
+            let mut open = true;
+            let presence = self.programmer;
+            egui::Window::new("USB access").open(&mut open).collapsible(false).resizable(false).default_width(460.0).show(ctx, |ui| {
+                ui.set_max_width(460.0);
+                ui.label(RichText::new("How does this app reach the programmer?").strong());
+                ui.label("It can talk to the CH341A in three ways; Options > USB access picks one, and Automatic tries them in this order:");
+                ui.add_space(4.0);
+                ui.label("1. The chip maker's Windows driver (CH341PAR), which Windows often installs by itself.");
+                ui.label(
+                    "2. Raw USB through WinUSB, the generic driver built into Windows. Assign WinUSB to the programmer once, for example with the free tool Zadig. Nothing else is needed.",
+                );
+                ui.label(
+                    "3. Raw USB through libusb-1.0. Put libusb-1.0.dll next to this app (on Linux or macOS the system libusb is used). On Windows the programmer still needs the WinUSB or libusb driver.",
+                );
+                ui.add_space(4.0);
+                ui.weak("The vendor's add-on library (CH341DLL.DLL) is never needed.");
+                ui.add_space(6.0);
+                let (c, t) = match presence {
+                    Presence::VendorDriver => (GOOD, "Programmer found, using the chip maker's driver."),
+                    Presence::RawUsb => (GOOD, "Programmer found as a plain USB device (WinUSB or libusb)."),
+                    Presence::Absent => (WARN, "No programmer found right now: plug it in."),
+                };
+                icons::label(ui, Icon::Dot, c, RichText::new(t).color(c));
+            });
+            if !open {
+                self.dialogs.driver = false;
+            }
+        }
+
+        if self.dialogs.about {
+            let mut open = true;
+            let supported = self.db.chips.iter().filter(|c| c.supported()).count();
+            let source = self.db.source.clone();
+            let total = self.db.chips.len();
+            egui::Window::new("About").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+                ui.heading("Burnish ChipFlash");
+                ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
+                ui.add_space(6.0);
+                ui.label("Reads, writes, erases and verifies memory chips with a CH341A USB programmer.");
+                ui.label("Supported: SPI flash (25xx), SPI EEPROM and F-RAM, I2C EEPROM (24xx), Microwire EEPROM (93xx).");
+                ui.add_space(6.0);
+                ui.weak(format!("Chip list: {source} ({total} chips, {supported} supported)"));
+                ui.weak("Talks to the programmer through the chip maker's driver, WinUSB or libusb; no vendor DLL is needed.");
+            });
+            if !open {
+                self.dialogs.about = false;
+            }
+        }
+    }
+
+    fn search_window(&mut self, ctx: &egui::Context) {
+        if !self.search.open {
+            return;
+        }
+        let mut open = true;
+        let mut choose: Option<usize> = None;
+        let mut close = false;
+        let title = self.search.title.clone().unwrap_or_else(|| "Search chip".into());
+        let db = &self.db;
+        let search = &mut self.search;
+        egui::Window::new(title)
+            .id(egui::Id::NULL.with("search"))
+            .open(&mut open)
+            .default_size([680.0, 460.0])
+            .collapsible(false)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Name:");
+                    let r = ui.add(egui::TextEdit::singleline(&mut search.query).hint_text("e.g. 25q64, or 25q*1.8 for 1.8 V parts").desired_width(280.0));
+                    if search.focus {
+                        r.request_focus();
+                        search.focus = false;
+                    }
+                    if r.changed() {
+                        search.title = None;
+                        search.results = db.search(&search.query);
+                        search.selected = None;
+                    }
+                    ui.checkbox(&mut search.only_supported, "Supported only");
+                });
+                let list: Vec<usize> = search.results.iter().copied().filter(|&i| !search.only_supported || db.chips[i].supported()).collect();
+                ui.weak(format!("Found: {} chips", list.len()));
+                ui.separator();
+                let row_h = 22.0;
+                let avail = ui.available_height() - 44.0;
+                egui::ScrollArea::vertical().max_height(avail.max(120.0)).auto_shrink([false, false]).show_rows(ui, row_h, list.len(), |ui, range| {
+                    for &i in &list[range] {
+                        let c = &db.chips[i];
+                        let selected = search.selected == Some(i);
+                        let w = ui.available_width();
+                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, row_h), egui::Sense::click());
+                        let p = ui.painter();
+                        if selected {
+                            p.rect_filled(rect, 4.0, ACCENT.gamma_multiply(0.3));
+                        } else if resp.hovered() {
+                            p.rect_filled(rect, 4.0, ui.visuals().widgets.hovered.weak_bg_fill);
+                        }
+                        let y = rect.center().y;
+                        let x = rect.left() + 6.0;
+                        let col = if c.supported() { ui.visuals().strong_text_color() } else { ui.visuals().weak_text_color() };
+                        let f = egui::FontId::proportional(13.5);
+                        p.text(egui::pos2(x, y), egui::Align2::LEFT_CENTER, c.display_name(), f.clone(), col);
+                        p.text(egui::pos2(x + 170.0, y), egui::Align2::LEFT_CENTER, &c.brand, f.clone(), col);
+                        p.text(egui::pos2(x + 290.0, y), egui::Align2::LEFT_CENTER, c.family.label(), f.clone(), col);
+                        p.text(egui::pos2(x + 440.0, y), egui::Align2::LEFT_CENTER, c.size_text(), f.clone(), col);
+                        p.text(egui::pos2(x + 520.0, y), egui::Align2::LEFT_CENTER, format!("{} V", c.vcc), f.clone(), col);
+                        if !c.supported() {
+                            p.text(egui::pos2(rect.right() - 6.0, y), egui::Align2::RIGHT_CENTER, "not yet supported", egui::FontId::proportional(11.5), WARN.gamma_multiply(0.8));
+                        }
+                        if resp.clicked() {
+                            search.selected = Some(i);
+                        }
+                        if resp.double_clicked() {
+                            choose = Some(i);
+                        }
+                    }
+                });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(search.selected.is_some(), egui::Button::new("Select")).clicked() {
+                        choose = search.selected;
+                    }
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if let Some(i) = choose {
+            self.select_chip(i);
+            close = true;
+        }
+        if !open || close {
+            self.search.open = false;
+        }
+    }
+
+    fn probe_programmer(&mut self) {
+        let due = self.last_probe.map(|t| t.elapsed().as_secs_f32() > 2.0).unwrap_or(true);
+        if due && !self.busy() {
+            self.last_probe = Some(Instant::now());
+            let now = ch341::presence();
+            let found = now != Presence::Absent;
+            let changed = found != (self.programmer != Presence::Absent);
+            self.programmer = now;
+            if changed {
+                if self.frame_count > 0 {
+                    if found {
+                        self.log(LogKind::Good, "Programmer connected.");
+                    } else {
+                        self.log(LogKind::Warn, "Programmer disconnected.");
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        use egui::{Key, KeyboardShortcut, Modifiers};
+        let sc = |k| KeyboardShortcut::new(Modifiers::COMMAND, k);
+        let (open, save, copy, find, goto, all) = ctx.input_mut(|i| {
+            (
+                i.consume_shortcut(&sc(Key::O)),
+                i.consume_shortcut(&sc(Key::S)),
+                i.consume_shortcut(&sc(Key::C)),
+                i.consume_shortcut(&sc(Key::F)),
+                i.consume_shortcut(&sc(Key::G)),
+                i.consume_shortcut(&sc(Key::A)),
+            )
+        });
+        if open {
+            self.open_dialog(FileAction::Open);
+        }
+        if save && !self.buffer.is_empty() {
+            self.open_dialog(FileAction::Save);
+        }
+        if copy && self.hex.focused && !self.buffer.is_empty() {
+            self.copy_selection(ctx);
+        }
+        if find && !self.buffer.is_empty() {
+            self.dialogs.find = Some((String::new(), true));
+        }
+        if goto && !self.buffer.is_empty() {
+            self.dialogs.goto = Some(String::new());
+        }
+        if all && self.hex.focused && !self.buffer.is_empty() {
+            self.hex.anchor = Some(0);
+            self.hex.cursor = self.buffer.len() - 1;
+        }
+    }
+
+    fn screenshot_step(&mut self, ctx: &egui::Context) {
+        let frame_count = self.frame_count;
+        let Some(plan) = &mut self.screenshot else { return };
+        ctx.request_repaint();
+        if plan.done.load(Ordering::Relaxed) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        if frame_count >= plan.frames && !plan.requested {
+            plan.requested = true;
+            let path = plan.path.clone();
+            let done = plan.done.clone();
+            let ctx2 = ctx.clone();
+            ctx.request_screenshot(move |img| {
+                let rgba: Vec<u8> = img.pixels().iter().flat_map(|c| c.to_array()).collect();
+                let png = crate::codec::png_encode(img.resolution()[0] as u32, img.resolution()[1] as u32, &rgba);
+                if let Some(dir) = path.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                if let Err(e) = std::fs::write(&path, png) {
+                    eprintln!("could not save screenshot: {e}");
+                }
+                done.store(true, Ordering::Relaxed);
+                ctx2.request_repaint();
+            });
+        }
+    }
+}
+
+fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return None;
+    }
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+fn load_chip_db(settings: &Settings) -> (ChipDb, String) {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(p) = &settings.chip_list {
+        candidates.push(p.clone());
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("chiplist.dat"));
+            candidates.push(dir.join("chiplist.xml"));
+        }
+    }
+    for p in candidates {
+        if p.exists() {
+            if let Ok(db) = ChipDb::load_file(&p) {
+                let n = db.chips.len();
+                return (db, format!("Chip list loaded from {} ({n} chips).", p.display()));
+            }
+        }
+    }
+    let db = ChipDb::builtin();
+    let n = db.chips.len();
+    let db_source = db.source.clone();
+    (db, format!("Using the {} ({n} chips). A different chip list file can be loaded from the Chip menu.", db_source))
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.apply_theme(&ctx);
+        self.poll_job();
+        self.poll_file_dialog();
+        self.probe_programmer();
+        self.handle_shortcuts(&ctx);
+        if self.busy() || self.pending_file.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_secs(2));
+        }
+
+        let panel_fill = ui.visuals().panel_fill;
+        egui::Panel::top("menu")
+            .frame(Frame::new().fill(panel_fill).inner_margin(Margin::symmetric(8, 4)))
+            .show(ui, |ui| self.menu_bar(ui));
+        egui::Panel::top("toolbar")
+            .frame(Frame::new().fill(panel_fill).inner_margin(Margin::symmetric(10, 6)))
+            .show(ui, |ui| self.toolbar(ui));
+        egui::Panel::bottom("status")
+            .exact_size(28.0)
+            .frame(Frame::new().fill(panel_fill).inner_margin(Margin::symmetric(10, 4)))
+            .show(ui, |ui| self.status_bar(ui));
+        egui::Panel::bottom("log")
+            .resizable(true)
+            .default_size(150.0)
+            .min_size(80.0)
+            .frame(Frame::new().fill(panel_fill).inner_margin(Margin::symmetric(10, 4)))
+            .show(ui, |ui| self.bottom_panel(ui));
+        egui::Panel::left("side")
+            .resizable(true)
+            .default_size(270.0)
+            .min_size(230.0)
+            .frame(Frame::new().fill(panel_fill).inner_margin(Margin::symmetric(10, 0)))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| self.side_panel(ui));
+            });
+        egui::CentralPanel::default_margins().show(ui, |ui| self.central(ui));
+
+        self.dialogs(&ctx);
+        self.frame_count += 1;
+        self.screenshot_step(&ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(j) = &self.job {
+            j.cancel.store(true, Ordering::Relaxed);
+        }
+        if self.screenshot.is_none() {
+            self.settings.save();
+        }
+    }
+}
