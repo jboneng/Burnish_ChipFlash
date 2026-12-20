@@ -234,7 +234,15 @@ const DIST_EXTRA: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7,
 
 /// Decode a raw deflate stream.
 pub fn inflate(data: &[u8]) -> Result<Vec<u8>, String> {
-    let mut out: Vec<u8> = Vec::with_capacity(data.len() * 4);
+    inflate_limited(data, usize::MAX).map(|(out, _)| out)
+}
+
+/// Decode a raw deflate stream that may be followed by other data. Returns
+/// the output and the number of input bytes the stream occupied. Fails when
+/// the output would exceed `max_out` bytes.
+pub fn inflate_limited(data: &[u8], max_out: usize) -> Result<(Vec<u8>, usize), String> {
+    const TOO_BIG: &str = "the unpacked data is larger than the limit";
+    let mut out: Vec<u8> = Vec::with_capacity(data.len().saturating_mul(4).min(1 << 24));
     let mut br = BitReader { data, pos: 0, bit: 0, bits: 0 };
     loop {
         let last = br.get(1)?;
@@ -250,6 +258,9 @@ pub fn inflate(data: &[u8]) -> Result<Vec<u8>, String> {
                 let end = br.pos + len;
                 if end > data.len() {
                     return Err("truncated stored block".into());
+                }
+                if out.len() + len > max_out {
+                    return Err(TOO_BIG.into());
                 }
                 out.extend_from_slice(&data[br.pos..end]);
                 br.pos = end;
@@ -304,6 +315,9 @@ pub fn inflate(data: &[u8]) -> Result<Vec<u8>, String> {
                 loop {
                     let sym = lit.decode(&mut br)?;
                     if sym < 256 {
+                        if out.len() >= max_out {
+                            return Err(TOO_BIG.into());
+                        }
                         out.push(sym as u8);
                     } else if sym == 256 {
                         break;
@@ -321,6 +335,9 @@ pub fn inflate(data: &[u8]) -> Result<Vec<u8>, String> {
                         if distance > out.len() {
                             return Err("distance too far back".into());
                         }
+                        if out.len() + len > max_out {
+                            return Err(TOO_BIG.into());
+                        }
                         let start = out.len() - distance;
                         for k in 0..len {
                             let b = out[start + k];
@@ -335,7 +352,8 @@ pub fn inflate(data: &[u8]) -> Result<Vec<u8>, String> {
             break;
         }
     }
-    Ok(out)
+    // The reader takes whole bytes only as needed, so `pos` is the end of the stream.
+    Ok((out, br.pos))
 }
 
 /// Decode a zlib stream (2-byte header, deflate data, Adler-32).

@@ -3,6 +3,7 @@
 //! random each part of the dump is, so its layout can be seen at a glance.
 
 use crate::codec::crc32;
+use crate::unpack::Packing;
 
 /// Something recognised inside the dump.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -12,6 +13,26 @@ pub struct Region {
     pub len: Option<usize>,
     pub kind: &'static str,
     pub detail: String,
+    /// Packed data this program can unpack: how it is packed and where it starts.
+    pub unpack: Option<(Packing, usize)>,
+}
+
+impl Region {
+    /// The bytes worth saving for this region: its stated length, or, when
+    /// the format does not state one, everything up to `next` (the start of
+    /// the following region, or the end of the dump).
+    pub fn extent(&self, next: usize) -> std::ops::Range<usize> {
+        match self.len {
+            Some(n) => self.offset..self.offset + n,
+            None => self.offset..next.max(self.offset),
+        }
+    }
+
+    /// A short file-name-safe word for the kind of region.
+    pub fn slug(&self) -> String {
+        let s: String = self.kind.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
+        s.split('-').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("-")
+    }
 }
 
 /// One slice of the dump on the entropy strip.
@@ -168,7 +189,14 @@ impl Scanner<'_> {
             Some(n) => Some(n as usize),
             None => None,
         };
-        self.out.push(Region { offset, len, kind, detail });
+        self.out.push(Region { offset, len, kind, detail, unpack: None });
+    }
+
+    /// Note that the region just added holds packed data starting at `at`.
+    fn packed(&mut self, packing: Packing, at: usize) {
+        if let Some(last) = self.out.last_mut() {
+            last.unpack = Some((packing, at));
+        }
     }
 
     /// Record a text banner, once however often the same text appears.
@@ -319,6 +347,11 @@ fn uimage(sc: &mut Scanner, i: usize) {
     let name = text_at(head, 32, 32);
     let name = if name.is_empty() { String::new() } else { format!("\"{name}\", ") };
     sc.add(i, Some(64 + u64::from(size)), "U-Boot image", format!("{name}{arch} {kind}, {comp}"));
+    match head[31] {
+        1 => sc.packed(Packing::Gzip, i + 64),
+        3 => sc.packed(Packing::Lzma, i + 64),
+        _ => {}
+    }
 }
 
 fn squashfs(sc: &mut Scanner, i: usize) {
@@ -361,6 +394,7 @@ fn gzip(sc: &mut Scanner, i: usize) {
     // FNAME without FEXTRA: the original file name follows the header.
     let name = if flags & 0x0C == 0x08 { text_at(d, i + 10, 48) } else { String::new() };
     sc.add(i, None, "gzip compressed data", if name.is_empty() { String::new() } else { format!("original name \"{name}\"") });
+    sc.packed(Packing::Gzip, i);
 }
 
 fn lzma(sc: &mut Scanner, i: usize) {
@@ -371,6 +405,7 @@ fn lzma(sc: &mut Scanner, i: usize) {
     if dict_ok && size_ok {
         let detail = if size == u64::MAX { String::new() } else { format!("unpacks to {}", size_text(size)) };
         sc.add(i, None, "LZMA compressed data", detail);
+        sc.packed(Packing::Lzma, i);
     }
 }
 
@@ -549,9 +584,34 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!((found[0].offset, found[0].len, found[0].kind), (0x100, Some(0x1040), "U-Boot image"));
         assert_eq!(found[0].detail, "\"OpenWrt kernel\", MIPS kernel, LZMA");
+        assert_eq!(found[0].unpack, Some((Packing::Lzma, 0x140)));
         // a damaged header is not reported
         d[0x100 + 20] ^= 1;
         assert!(scan(&d).is_empty());
+    }
+
+    #[test]
+    fn packed_data_found_by_the_scan_can_be_unpacked() {
+        use crate::unpack::{samples, unpack};
+        let gz = samples::hex(samples::GZIP_HELLO);
+        let lz = samples::hex(samples::LZMA_HELLO_MARKER);
+        // a boot image whose payload is LZMA, and a loose gzip stream further on
+        let mut head = [0u8; 64];
+        place(&mut head, 0, &[0x27, 0x05, 0x19, 0x56]);
+        place(&mut head, 12, &(lz.len() as u32).to_be_bytes());
+        place(&mut head, 28, &[5, 2, 2, 3]);
+        let sum = crc32(&head);
+        place(&mut head, 4, &sum.to_be_bytes());
+        let mut d = vec![0xFFu8; 0x1000];
+        place(&mut d, 0x200, &head);
+        place(&mut d, 0x240, &lz);
+        place(&mut d, 0x800, &gz);
+        let found = scan(&d);
+        let unpacked: Vec<Vec<u8>> = found.iter().filter_map(|r| r.unpack).map(|(packing, at)| unpack(packing, &d[at..]).unwrap().data).collect();
+        // the boot image and the LZMA stream inside it both lead to the same payload
+        assert_eq!(found.iter().map(|r| (r.offset, r.kind)).collect::<Vec<_>>(), [(0x200, "U-Boot image"), (0x240, "LZMA compressed data"), (0x800, "gzip compressed data")]);
+        assert_eq!(unpacked, vec![samples::TEXT.to_vec(); 3]);
+        assert_eq!(found[0].extent(found[1].offset), 0x200..0x240 + lz.len());
     }
 
     #[test]
@@ -640,6 +700,13 @@ mod tests {
         let found = scan(&d);
         assert_eq!(found[0].detail, "original name \"rootfs.cpio\"");
         assert_eq!(found[3].len, Some(0x200));
+        assert_eq!(found[0].unpack, Some((Packing::Gzip, 0x010)));
+        assert_eq!(found[1].unpack, Some((Packing::Lzma, 0x100)));
+        assert_eq!(found[2].unpack, None);
+        // a region without a stated length is saved up to the next one
+        assert_eq!(found[0].extent(found[1].offset), 0x010..0x100);
+        assert_eq!(found[3].extent(found[4].offset), 0x300..0x500);
+        assert_eq!((found[0].slug(), found[5].slug()), ("gzip-compressed-data".to_string(), "u-boot-boot-loader".to_string()));
         assert_eq!(found[4].detail, "RSA PRIVATE KEY");
         assert_eq!(found[6].detail, "32-bit little-endian, ARM");
     }

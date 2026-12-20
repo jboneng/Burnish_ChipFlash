@@ -43,6 +43,9 @@ microcontrollers) are shown in search results but marked "not yet supported".
 - Read, write, erase, blank-check and verify
 - Firmware map: shows the layout of a dump at a glance and lists the boot
   images, file systems, compressed data and keys found in it
+- Carve and extract: save any recognised region or hex selection to its own
+  file, and unpack gzip and LZMA data
+- Strings browser: lists the readable text in a dump, with a filter
 - Bus console: send raw SPI and I2C commands, scan the I2C bus for devices,
   and save command sequences as scripts
 - Hex editor with find, fill and go-to
@@ -77,15 +80,29 @@ offset, size and details. Click an offset to go to it. The scan knows:
 | Other | PEM keys and certificates, GPT partition tables, SQLite databases, PNG, JPEG and GIF images |
 
 The scan looks for known signatures and checks headers where the format allows
-it. It does not unpack anything, and a vendor's own format will show up only
-as high-entropy data with no entry in the list. After editing the buffer by
-hand, press **Rescan**.
+it. A vendor's own format will show up only as high-entropy data with no entry
+in the list. After editing the buffer by hand, press **Rescan**.
+
+**Saving and unpacking.** Each entry has a **Save** button that writes that
+region to its own file. When the format states its size, exactly that much is
+saved; when it does not, the region is saved up to the next entry, and the
+button's tooltip says so. Entries holding gzip or LZMA data, including U-Boot
+images packed that way, also have an **Unpack** button that saves the unpacked
+contents. gzip data is checked against its stored checksum; LZMA carries none,
+so a damaged stream may only be noticed if it stops making sense. Open the
+unpacked file to map what is inside it. Other compression formats can be
+saved but not unpacked.
+
+For anything the scan does not recognise, select the bytes in the Memory tab
+and use **Buffer → Save selection to file**.
 
 You can also open a dump straight into the map from the command line:
 
 ```
 burnish-chipflash --tab map dump.bin
 ```
+
+`--tab strings` and `--tab bus` work the same way.
 
 ## Bus console
 
@@ -117,6 +134,25 @@ Bytes are hex (`9F`, `0x9F`, or run together as `9F0000`). I2C addresses are
 Commands are sent exactly as typed. The connection check, write protection
 handling and automatic backup do not apply in the console, so a typed erase
 or write command takes effect immediately.
+
+## Strings browser
+
+![The Strings tab listing text found in a sample firmware image](docs/strings.png)
+
+The **Strings** tab lists the readable text in the buffer: plain text and the
+two-byte text PC firmware uses (marked `w`). Version numbers, addresses, file
+paths, messages and forgotten passwords tend to show up here even when the
+surrounding format is unknown.
+
+- **Filter** narrows the list to strings containing what you type, in any
+  letter case. The words under it are common starting points.
+- **Shortest** sets the minimum length; lower it to catch short settings,
+  raise it to cut clutter.
+- **Words only** hides strings that look like chance bytes. Untick it to see
+  everything.
+- Click an offset to select that string in the Memory tab. Right-click a
+  string to copy it or its offset.
+- **Save list** writes the strings shown, with their offsets, to a text file.
 
 ## Safety features
 

@@ -36,6 +36,13 @@ impl HexView {
         self.scroll_to = Some(addr);
     }
 
+    /// Select the bytes from `start` to `end` inclusive and scroll to them.
+    pub fn select(&mut self, start: usize, end: usize) {
+        self.goto(start);
+        self.anchor = Some(start);
+        self.cursor = end.max(start);
+    }
+
     /// Draw the editor. Returns true when the data changed.
     pub fn ui(&mut self, ui: &mut egui::Ui, data: &mut [u8], per_row: usize, theme: &Theme) -> bool {
         let mut changed = false;

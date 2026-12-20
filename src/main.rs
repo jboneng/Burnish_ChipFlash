@@ -13,6 +13,8 @@ mod icons;
 mod ops;
 mod platform;
 mod sfdp;
+mod strings;
+mod unpack;
 
 use eframe::egui;
 use std::path::PathBuf;

@@ -30,8 +30,34 @@ enum LogKind {
 enum Tab {
     Memory,
     Map,
+    Strings,
     Bus,
     Wiring,
+}
+
+/// The text found in the buffer, and the filter applied to it.
+struct StringsState {
+    fingerprint: u64,
+    min_chars: usize,
+    found: Vec<crate::strings::Found>,
+    /// Indices into `found` that pass the filter described by `shown_for`.
+    shown: Vec<u32>,
+    shown_for: (String, bool),
+}
+
+/// Something to do with a region of the firmware map, chosen in the Map tab.
+enum MapAction {
+    Jump(usize),
+    Save(usize),
+    Unpack(usize),
+}
+
+/// Bytes waiting for the user to choose where to save them.
+struct PendingSave {
+    data: Vec<u8>,
+    name: String,
+    /// What the bytes are, for the log.
+    what: String,
 }
 
 /// State of the bus console tab.
@@ -141,6 +167,8 @@ enum FileAction {
     ChipList,
     ScriptOpen,
     ScriptSave,
+    /// Save the bytes held in `pending_save`.
+    SaveBytes,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -194,6 +222,11 @@ pub struct App {
     tab: Tab,
     fwmap: Option<MapState>,
     console: Console,
+    strings: Option<StringsState>,
+    strings_query: String,
+    strings_min: usize,
+    strings_words_only: bool,
+    pending_save: Option<PendingSave>,
     search: SearchState,
     dialogs: Dialogs,
     pending_file: Option<(FileAction, Receiver<platform::DialogResult>)>,
@@ -226,6 +259,11 @@ impl App {
             tab: Tab::Memory,
             fwmap: None,
             console: Console { focus: true, ..Console::default() },
+            strings: None,
+            strings_query: String::new(),
+            strings_min: 6,
+            strings_words_only: true,
+            pending_save: None,
             search: SearchState::default(),
             dialogs: Dialogs::default(),
             pending_file: None,
@@ -249,6 +287,7 @@ impl App {
         match tab.as_deref() {
             Some("map") => app.tab = Tab::Map,
             Some("bus") => app.tab = Tab::Bus,
+            Some("strings") => app.tab = Tab::Strings,
             Some("wiring") => app.tab = Tab::Wiring,
             _ => {}
         }
@@ -498,6 +537,14 @@ impl App {
             FileAction::ChipList => (false, "Load chip list", vec![("Chip list (*.dat;*.xml)", "*.dat;*.xml"), ("All files", "*.*")], String::new(), "dat"),
             FileAction::ScriptOpen => (false, "Run bus script", vec![("Bus script (*.txt)", "*.txt"), ("All files", "*.*")], String::new(), "txt"),
             FileAction::ScriptSave => (true, "Save commands as a script", vec![("Bus script (*.txt)", "*.txt"), ("All files", "*.*")], "bus-script.txt".to_string(), "txt"),
+            FileAction::SaveBytes => {
+                let name = self.pending_save.as_ref().map(|p| p.name.clone()).unwrap_or_default();
+                if name.ends_with(".txt") {
+                    (true, "Save", vec![("Text file (*.txt)", "*.txt"), ("All files", "*.*")], name, "txt")
+                } else {
+                    (true, "Save", vec![("Binary file (*.bin)", "*.bin"), ("All files", "*.*")], name, "bin")
+                }
+            }
         };
         let rx = platform::spawn_dialog(
             save,
@@ -516,7 +563,10 @@ impl App {
         self.pending_file = None;
         let path = match result {
             Ok(Some(path)) => path,
-            Ok(None) => return,
+            Ok(None) => {
+                self.pending_save = None;
+                return;
+            }
             Err(e) => {
                 self.log(LogKind::Error, e);
                 return;
@@ -567,6 +617,190 @@ impl App {
                     Err(e) => self.console_push(crate::bus::LineKind::Error, format!("Cannot write {}: {e}", path.display())),
                 }
             }
+            FileAction::SaveBytes => {
+                if let Some(pending) = self.pending_save.take() {
+                    match std::fs::write(&path, &pending.data) {
+                        Ok(()) => self.log(LogKind::Good, format!("Saved {} ({} bytes) to {}", pending.what, pending.data.len(), path.display())),
+                        Err(e) => self.log(LogKind::Error, format!("Cannot write {}: {e}", path.display())),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Ask where to save `data`, then write it there.
+    fn save_bytes(&mut self, data: Vec<u8>, name: String, what: String) {
+        if self.pending_file.is_some() {
+            return;
+        }
+        self.pending_save = Some(PendingSave { data, name, what });
+        self.open_dialog(FileAction::SaveBytes);
+    }
+
+    /// Start of the region after `index` in the firmware map, or the end of the buffer.
+    fn map_next_start(&self, index: usize) -> usize {
+        let Some(state) = &self.fwmap else { return self.buffer.len() };
+        let offset = state.map.regions[index].offset;
+        state.map.regions.iter().map(|r| r.offset).find(|&o| o > offset).unwrap_or(self.buffer.len())
+    }
+
+    /// Save a region of the firmware map to a file.
+    fn carve_region(&mut self, index: usize) {
+        let Some(region) = self.fwmap.as_ref().and_then(|s| s.map.regions.get(index)).cloned() else { return };
+        let range = region.extent(self.map_next_start(index));
+        let Some(bytes) = self.buffer.get(range.clone()) else {
+            self.log(LogKind::Error, "That region is no longer inside the buffer. Rescan the map.");
+            return;
+        };
+        let name = format!("{}_{:06X}.bin", region.slug(), region.offset);
+        self.save_bytes(bytes.to_vec(), name, format!("{} from {:06X}", region.kind, region.offset));
+    }
+
+    /// Unpack the compressed data of a region and save the result to a file.
+    fn unpack_region(&mut self, index: usize) {
+        let Some(region) = self.fwmap.as_ref().and_then(|s| s.map.regions.get(index)).cloned() else { return };
+        let Some((packing, at)) = region.unpack else { return };
+        let Some(packed) = self.buffer.get(at..) else { return };
+        match crate::unpack::unpack(packing, packed) {
+            Ok(unpacked) => {
+                let checked = if unpacked.verified { "checksum correct" } else { "this format carries no checksum to confirm it" };
+                self.log(LogKind::Good, format!("Unpacked {} at {:06X}: {} bytes ({checked}).", packing.label(), at, unpacked.data.len()));
+                let name = format!("{}_{:06X}_unpacked.bin", region.slug(), region.offset);
+                self.save_bytes(unpacked.data, name, format!("unpacked {} from {:06X}", packing.label(), at));
+            }
+            Err(e) => self.log(LogKind::Error, format!("Could not unpack the {} data at {:06X}: {e}.", packing.label(), at)),
+        }
+    }
+
+    /// The Strings tab: readable text found in the buffer, with a filter.
+    fn strings_browser(&mut self, ui: &mut egui::Ui) {
+        if self.buffer.is_empty() {
+            ui.vertical_centered(|ui| {
+                ui.add_space(ui.available_height() * 0.3);
+                ui.label(RichText::new("No text to show yet").size(20.0).strong());
+                ui.add_space(4.0);
+                ui.weak("Read a chip or open a file, and the readable text in it is listed here.");
+            });
+            return;
+        }
+        let fingerprint = buffer_fingerprint(&self.buffer);
+        let mut rescan = !self.strings.as_ref().is_some_and(|s| s.fingerprint == fingerprint && s.min_chars == self.strings_min);
+        let mut save_list = false;
+        ui.horizontal(|ui| {
+            ui.label("Filter:");
+            ui.add(egui::TextEdit::singleline(&mut self.strings_query).hint_text("text to look for, any letter case").desired_width(240.0));
+            if ui.add_enabled(!self.strings_query.is_empty(), egui::Button::new("Clear").small()).clicked() {
+                self.strings_query.clear();
+            }
+            ui.add_space(8.0);
+            ui.label("Shortest:");
+            egui::ComboBox::from_id_salt("strings_min").width(56.0).selected_text(format!("{}", self.strings_min)).show_ui(ui, |ui| {
+                for n in [4usize, 6, 8, 12, 16, 24] {
+                    ui.selectable_value(&mut self.strings_min, n, format!("{n} characters"));
+                }
+            });
+            ui.checkbox(&mut self.strings_words_only, "Words only").on_hover_text("Hide strings that look like chance bytes: few letters, or no three letters in a row.");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Rescan").on_hover_text("Search the buffer again after editing it.").clicked() {
+                    rescan = true;
+                }
+                if ui.button("Save list...").on_hover_text("Save the strings shown, with their offsets, to a text file.").clicked() {
+                    save_list = true;
+                }
+            });
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.weak("Try:");
+            for word in ["http", "passw", "admin", "key", "version", "/etc/", "root", "debug"] {
+                if ui.add(egui::Button::new(word).small()).clicked() {
+                    self.strings_query = word.to_string();
+                }
+            }
+        });
+        if rescan || self.strings.as_ref().is_some_and(|s| s.min_chars != self.strings_min) {
+            let found = crate::strings::find(&self.buffer, self.strings_min);
+            self.strings = Some(StringsState { fingerprint, min_chars: self.strings_min, found, shown: Vec::new(), shown_for: ("\u{0}".into(), false) });
+        }
+        let Some(state) = &mut self.strings else { return };
+        let wanted = (self.strings_query.clone(), self.strings_words_only);
+        if state.shown_for != wanted {
+            let needle = self.strings_query.to_ascii_lowercase();
+            let words_only = self.strings_words_only;
+            state.shown = state
+                .found
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| (!words_only || crate::strings::looks_like_text(&self.buffer, f)) && crate::strings::contains(&self.buffer, f, needle.as_bytes()))
+                .map(|(i, _)| i as u32)
+                .collect();
+            state.shown_for = wanted;
+        }
+        let weak = ui.visuals().weak_text_color();
+        let capped = if state.found.len() >= crate::strings::MAX_STRINGS { " (the list is cut off at this number; raise the shortest length to see the rest)" } else { "" };
+        ui.label(
+            RichText::new(if self.strings_query.is_empty() {
+                format!("{} of {} strings shown{capped}", state.shown.len(), state.found.len())
+            } else {
+                format!("{} of {} strings contain \"{}\"{capped}", state.shown.len(), state.found.len(), self.strings_query)
+            })
+            .small()
+            .color(weak),
+        );
+        ui.separator();
+
+        let digits = if self.buffer.len() > 1 << 24 { 8 } else { 6 };
+        let row_height = 20.0;
+        let mut jump: Option<crate::strings::Found> = None;
+        let mut copy: Option<String> = None;
+        let buffer = &self.buffer;
+        let state = &*state;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, row_height, state.shown.len(), |ui, rows| {
+            for row in rows {
+                let f = &state.found[state.shown[row] as usize];
+                ui.horizontal(|ui| {
+                    ui.set_height(row_height);
+                    if ui.link(RichText::new(format!("{:0digits$X}", f.offset)).monospace()).on_hover_text("Show in Memory").clicked() {
+                        jump = Some(*f);
+                    }
+                    ui.label(RichText::new(format!("{:>5}{}", f.chars(), if f.wide { " w" } else { "  " })).monospace().color(weak)).on_hover_text(if f.wide {
+                        "Length in characters. w: two bytes per character."
+                    } else {
+                        "Length in characters."
+                    });
+                    let shown = crate::strings::text(buffer, f, 300);
+                    let label = ui.add(egui::Label::new(RichText::new(&shown).monospace()).truncate().sense(egui::Sense::click()));
+                    label.context_menu(|ui| {
+                        if ui.button("Copy text").clicked() {
+                            copy = Some(crate::strings::text(buffer, f, usize::MAX));
+                            ui.close();
+                        }
+                        if ui.button("Copy offset").clicked() {
+                            copy = Some(format!("{:0digits$X}", f.offset));
+                            ui.close();
+                        }
+                    });
+                });
+            }
+        });
+        if state.shown.is_empty() {
+            ui.weak("No strings match. Try a shorter filter, a smaller shortest length, or untick Words only.");
+        }
+        if let Some(text) = copy {
+            ui.ctx().copy_text(text);
+        }
+        if save_list {
+            let mut text = String::new();
+            for &i in &state.shown {
+                let f = &state.found[i as usize];
+                text.push_str(&format!("{:0digits$X}\t{}\n", f.offset, crate::strings::text(buffer, f, usize::MAX)));
+            }
+            let count = state.shown.len();
+            self.save_bytes(text.into_bytes(), "strings.txt".into(), format!("{count} strings"));
+        }
+        if let Some(f) = jump {
+            self.hex.select(f.offset, f.offset + f.len - 1);
+            self.tab = Tab::Memory;
         }
     }
 
@@ -950,6 +1184,13 @@ impl App {
                     self.copy_selection(ui.ctx());
                     ui.close();
                 }
+                if ui.add_enabled(has, egui::Button::new("Save selection to file...")).on_hover_text("Save the selected bytes of the Memory tab as their own file.").clicked() {
+                    let (a, b) = self.hex.selection();
+                    if let Some(bytes) = self.buffer.get(a..=b) {
+                        self.save_bytes(bytes.to_vec(), format!("selection_{a:06X}-{b:06X}.bin"), format!("the selection {a:06X}-{b:06X}"));
+                    }
+                    ui.close();
+                }
                 if ui.add_enabled(has, egui::Button::new("Select all")).clicked() {
                     self.hex.anchor = Some(0);
                     self.hex.cursor = self.buffer.len() - 1;
@@ -1294,6 +1535,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.tab, Tab::Memory, RichText::new("Memory").size(14.0));
             ui.selectable_value(&mut self.tab, Tab::Map, RichText::new("Map").size(14.0));
+            ui.selectable_value(&mut self.tab, Tab::Strings, RichText::new("Strings").size(14.0));
             if ui.selectable_value(&mut self.tab, Tab::Bus, RichText::new("Bus").size(14.0)).clicked() {
                 self.console.focus = true;
             }
@@ -1349,6 +1591,7 @@ impl App {
                 }
             }
             Tab::Map => self.firmware_map(ui),
+            Tab::Strings => self.strings_browser(ui),
             Tab::Bus => self.bus_console(ui),
             Tab::Wiring => self.wiring(ui),
         }
@@ -1385,7 +1628,7 @@ impl App {
         let text = ui.visuals().text_color();
         let weak = ui.visuals().weak_text_color();
         let mono = egui::FontId::monospace(11.5);
-        let mut jump: Option<usize> = None;
+        let mut action: Option<MapAction> = None;
         let digits = if map.len > 1 << 24 { 8 } else { 6 };
 
         // ---- entropy strip, with a lane of marks above it for the regions found
@@ -1449,7 +1692,7 @@ impl App {
                 let near: Vec<&crate::fwmap::Region> = map.regions.iter().filter(|r| r.offset + reach >= start && r.offset < end + reach).take(4).collect();
                 let class = map.class_of(block).label();
                 if resp.clicked() {
-                    jump = Some(near.first().map(|r| r.offset).unwrap_or(start));
+                    action = Some(MapAction::Jump(near.first().map(|r| r.offset).unwrap_or(start)));
                 }
                 resp.on_hover_ui_at_pointer(|ui| {
                     ui.label(RichText::new(format!("{start:0digits$X} - {:0digits$X}", end - 1)).monospace().strong());
@@ -1506,14 +1749,14 @@ impl App {
         } else {
             ui.label(RichText::new(format!("{} recognised", if map.regions.len() == 1 { "1 item".to_string() } else { format!("{} items", map.regions.len()) })).small().color(weak));
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                egui::Grid::new("fwmap_regions").num_columns(4).striped(true).spacing([18.0, 5.0]).show(ui, |ui| {
-                    for h in ["Offset", "Size", "Type", "Details"] {
+                egui::Grid::new("fwmap_regions").num_columns(5).striped(true).spacing([18.0, 5.0]).show(ui, |ui| {
+                    for h in ["Offset", "Size", "Type", "Details", ""] {
                         ui.label(RichText::new(h).small().strong().color(weak));
                     }
                     ui.end_row();
-                    for r in &map.regions {
+                    for (index, r) in map.regions.iter().enumerate() {
                         if ui.link(RichText::new(format!("{:0digits$X}", r.offset)).monospace()).on_hover_text("Show in Memory").clicked() {
-                            jump = Some(r.offset);
+                            action = Some(MapAction::Jump(r.offset));
                         }
                         ui.label(match r.len {
                             Some(n) => chipdb::human_size_approx(n as u64),
@@ -1521,14 +1764,39 @@ impl App {
                         });
                         ui.label(r.kind);
                         ui.label(&r.detail);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let next = map.regions.iter().map(|o| o.offset).find(|&o| o > r.offset).unwrap_or(map.len);
+                            let extent = r.extent(next);
+                            let tip = if r.len.is_some() {
+                                format!("Save these {} to a file.", chipdb::human_size_approx(extent.len() as u64))
+                            } else if next < map.len {
+                                format!("The format does not state a size, so this saves the {} up to the next item at {next:0digits$X}.", chipdb::human_size_approx(extent.len() as u64))
+                            } else {
+                                format!("The format does not state a size, so this saves the {} up to the end of the buffer.", chipdb::human_size_approx(extent.len() as u64))
+                            };
+                            if ui.add_enabled(!extent.is_empty(), egui::Button::new("Save...").small()).on_hover_text(tip).clicked() {
+                                action = Some(MapAction::Save(index));
+                            }
+                            if let Some((packing, _)) = r.unpack {
+                                if ui.add(egui::Button::new("Unpack...").small()).on_hover_text(format!("Unpack the {} data and save the result to a file.", packing.label())).clicked() {
+                                    action = Some(MapAction::Unpack(index));
+                                }
+                            }
+                        });
                         ui.end_row();
                     }
                 });
             });
         }
-        if let Some(offset) = jump {
-            self.hex.goto(offset.min(self.buffer.len().saturating_sub(1)));
-            self.tab = Tab::Memory;
+        match action {
+            Some(MapAction::Jump(offset)) => {
+                self.hex.goto(offset.min(self.buffer.len().saturating_sub(1)));
+                self.tab = Tab::Memory;
+            }
+            Some(MapAction::Save(index)) => self.carve_region(index),
+            Some(MapAction::Unpack(index)) => self.unpack_region(index),
+            None => {}
         }
     }
 
