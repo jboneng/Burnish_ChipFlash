@@ -123,7 +123,7 @@ pub struct App {
     tab: Tab,
     search: SearchState,
     dialogs: Dialogs,
-    pending_file: Option<(FileAction, Receiver<Option<PathBuf>>)>,
+    pending_file: Option<(FileAction, Receiver<platform::DialogResult>)>,
     confirm: Option<Confirm>,
     i2c_pins: u8,
     detected_id: Option<String>,
@@ -388,7 +388,14 @@ impl App {
         let action = *action;
         let Ok(result) = rx.try_recv() else { return };
         self.pending_file = None;
-        let Some(path) = result else { return };
+        let path = match result {
+            Ok(Some(path)) => path,
+            Ok(None) => return,
+            Err(e) => {
+                self.log(LogKind::Error, e);
+                return;
+            }
+        };
         match action {
             FileAction::Open => self.open_file(path),
             FileAction::Save => match crate::fileio::save(&path, &self.buffer) {

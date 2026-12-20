@@ -49,7 +49,7 @@ No vendor DLL is required. The method can be fixed under
 ## Building
 
 Requires a recent stable [Rust toolchain](https://rustup.rs). Windows is the
-main target.
+main target and the only system the program has been run on so far.
 
 ```
 cargo build --release
@@ -58,6 +58,16 @@ cargo build --release
 The program is written to `target/release/burnish-chipflash.exe`.
 
 Run the tests with `cargo test`.
+
+### macOS and Linux
+
+The code compiles for macOS and Linux, but has not been tested on either yet.
+Both reach the programmer through libusb-1.0, which must be installed.
+
+- **macOS:** install libusb, for example with `brew install libusb`.
+- **Linux:** install libusb-1.0 and either `zenity` or `kdialog`, which the
+  program uses for its Open and Save dialogs. Access to the USB device
+  usually needs a udev rule or running as root.
 
 ## Caution
 

@@ -43,8 +43,12 @@ mod sys {
 /// A file type filter: (description, patterns separated by `;`).
 pub type Filter<'a> = (&'a str, &'a str);
 
+/// The chosen file, `None` when the dialog was cancelled, or the reason no
+/// dialog could be shown.
+pub type DialogResult = Result<Option<PathBuf>, String>;
+
 #[cfg(windows)]
-fn dialog(save: bool, title: &str, filters: &[Filter], default_name: &str, default_ext: &str) -> Option<PathBuf> {
+fn dialog(save: bool, title: &str, filters: &[Filter], default_name: &str, default_ext: &str) -> DialogResult {
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
@@ -90,19 +94,125 @@ fn dialog(save: bool, title: &str, filters: &[Filter], default_name: &str, defau
     };
     let ok = unsafe { if save { sys::GetSaveFileNameW(&mut ofn) } else { sys::GetOpenFileNameW(&mut ofn) } };
     if ok == 0 {
-        return None;
+        return Ok(None);
     }
     let end = file.iter().position(|&c| c == 0).unwrap_or(file.len());
-    Some(PathBuf::from(String::from_utf16_lossy(&file[..end])))
+    Ok(Some(PathBuf::from(String::from_utf16_lossy(&file[..end]))))
 }
 
+/// Filter description without the pattern list in brackets.
+#[cfg(any(all(not(windows), not(target_os = "macos")), test))]
+fn filter_label(desc: &str) -> &str {
+    desc.split(" (").next().unwrap_or(desc).trim()
+}
+
+/// Patterns of one filter as separate globs; `*.*` becomes `*` so files
+/// without an extension are listed too.
+#[cfg(any(all(not(windows), not(target_os = "macos")), test))]
+fn filter_globs(patterns: &str) -> Vec<&str> {
+    patterns.split(';').map(str::trim).filter(|p| !p.is_empty()).map(|p| if p == "*.*" { "*" } else { p }).collect()
+}
+
+/// Add the default extension when the chosen save name has none.
+#[cfg(any(not(windows), test))]
+fn with_default_ext(path: PathBuf, save: bool, default_ext: &str) -> PathBuf {
+    if save && !default_ext.is_empty() && path.extension().is_none() {
+        path.with_extension(default_ext)
+    } else {
+        path
+    }
+}
+
+/// Run a helper program that shows the dialog and prints the chosen path.
+/// `Ok(None)` means the helper is not installed.
 #[cfg(not(windows))]
-fn dialog(_save: bool, _title: &str, _filters: &[Filter], _default_name: &str, _default_ext: &str) -> Option<PathBuf> {
-    None
+fn run_helper(program: &str, args: &[String]) -> Result<Option<std::process::Output>, String> {
+    match std::process::Command::new(program).args(args).stdin(std::process::Stdio::null()).output() {
+        Ok(out) => Ok(Some(out)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("Could not start {program}: {e}")),
+    }
+}
+
+/// The path a helper printed, without the trailing line break.
+#[cfg(not(windows))]
+fn printed_path(out: &std::process::Output) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut bytes = out.stdout.as_slice();
+    while let [rest @ .., b'\n' | b'\r'] = bytes {
+        bytes = rest;
+    }
+    if bytes.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
+    }
+}
+
+/// macOS: the system file panel, shown through `osascript`.
+#[cfg(target_os = "macos")]
+fn dialog(save: bool, title: &str, _filters: &[Filter], default_name: &str, default_ext: &str) -> DialogResult {
+    // Texts are passed as arguments so they need no quoting inside the script.
+    let body = if save {
+        "POSIX path of (choose file name with prompt (item 1 of argv) default name (item 2 of argv))"
+    } else {
+        "POSIX path of (choose file with prompt (item 1 of argv))"
+    };
+    let args: Vec<String> = ["-e", "on run argv", "-e", body, "-e", "end run", title, default_name].iter().map(|s| s.to_string()).collect();
+    let out = run_helper("osascript", &args)?.ok_or("The file dialog could not be shown: osascript was not found.")?;
+    if out.status.success() {
+        return Ok(printed_path(&out).map(|p| with_default_ext(p, save, default_ext)));
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    if err.contains("-128") {
+        Ok(None) // cancelled
+    } else {
+        Err(format!("The file dialog failed: {}", err.trim()))
+    }
+}
+
+/// Linux and other Unix systems: `zenity` or `kdialog`, whichever is
+/// installed. KDE sessions try `kdialog` first.
+#[cfg(all(not(windows), not(target_os = "macos")))]
+fn dialog(save: bool, title: &str, filters: &[Filter], default_name: &str, default_ext: &str) -> DialogResult {
+    let zenity = || {
+        let mut args = vec!["--file-selection".to_string(), format!("--title={title}")];
+        if save {
+            args.push("--save".into());
+            args.push("--confirm-overwrite".into());
+            if !default_name.is_empty() {
+                args.push(format!("--filename={default_name}"));
+            }
+        }
+        for (desc, patterns) in filters {
+            args.push(format!("--file-filter={} | {}", filter_label(desc), filter_globs(patterns).join(" ")));
+        }
+        run_helper("zenity", &args)
+    };
+    let kdialog = || {
+        let list: Vec<String> = filters.iter().map(|(desc, patterns)| format!("{}|{}", filter_globs(patterns).join(" "), filter_label(desc))).collect();
+        let start = if save && !default_name.is_empty() { default_name } else { "." };
+        let args = vec!["--title".to_string(), title.to_string(), if save { "--getsavefilename" } else { "--getopenfilename" }.to_string(), start.to_string(), list.join("\n")];
+        run_helper("kdialog", &args)
+    };
+    let kde = std::env::var("XDG_CURRENT_DESKTOP").map(|d| d.to_ascii_uppercase().contains("KDE")).unwrap_or(false);
+    let first = if kde { kdialog()? } else { zenity()? };
+    let out = match first {
+        Some(out) => out,
+        None => match if kde { zenity()? } else { kdialog()? } {
+            Some(out) => out,
+            None => return Err("No file dialog is available. Install zenity or kdialog and try again.".into()),
+        },
+    };
+    match out.status.code() {
+        Some(0) => Ok(printed_path(&out).map(|p| with_default_ext(p, save, default_ext))),
+        Some(1) => Ok(None), // cancelled
+        _ => Err(format!("The file dialog failed: {}", String::from_utf8_lossy(&out.stderr).trim())),
+    }
 }
 
 /// Show a file dialog on its own thread so the window keeps drawing.
-pub fn spawn_dialog(save: bool, title: String, filters: Vec<(String, String)>, default_name: String, default_ext: String) -> std::sync::mpsc::Receiver<Option<PathBuf>> {
+pub fn spawn_dialog(save: bool, title: String, filters: Vec<(String, String)>, default_name: String, default_ext: String) -> std::sync::mpsc::Receiver<DialogResult> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let f: Vec<Filter> = filters.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
@@ -228,5 +338,25 @@ impl Settings {
         self.recent.retain(|r| r != &p);
         self.recent.insert(0, p);
         self.recent.truncate(10);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filters_are_split_for_dialog_helpers() {
+        assert_eq!(filter_label("Memory dumps (*.bin;*.hex)"), "Memory dumps");
+        assert_eq!(filter_label("All files"), "All files");
+        assert_eq!(filter_globs("*.bin;*.hex; *.rom"), ["*.bin", "*.hex", "*.rom"]);
+        assert_eq!(filter_globs("*.*"), ["*"]);
+    }
+
+    #[test]
+    fn save_name_gets_default_extension_only_when_missing() {
+        assert_eq!(with_default_ext(PathBuf::from("dump"), true, "bin"), PathBuf::from("dump.bin"));
+        assert_eq!(with_default_ext(PathBuf::from("dump.hex"), true, "bin"), PathBuf::from("dump.hex"));
+        assert_eq!(with_default_ext(PathBuf::from("dump"), false, "bin"), PathBuf::from("dump"));
     }
 }

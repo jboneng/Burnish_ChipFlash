@@ -11,7 +11,7 @@ name = "burnish-chipflash"
 path = "src/main.rs"
 
 [dependencies]
-eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts"] }
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
 
 [profile.release]
 opt-level = 3
