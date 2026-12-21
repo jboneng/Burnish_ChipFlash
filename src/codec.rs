@@ -422,9 +422,42 @@ pub fn png_encode(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     png
 }
 
+/// Copy `data` over `buffer` starting at `offset`, leaving everything else as
+/// it is. Returns how many bytes ended up different. Nothing is changed when
+/// the data is empty or does not fit.
+pub fn place(buffer: &mut [u8], offset: usize, data: &[u8]) -> Result<usize, String> {
+    if data.is_empty() {
+        return Err("That file is empty. Nothing was changed.".into());
+    }
+    if offset >= buffer.len() {
+        return Err(format!("{offset:06X} is past the end of the buffer. Nothing was changed."));
+    }
+    let room = buffer.len() - offset;
+    if data.len() > room {
+        return Err(format!("The file does not fit: placed at {offset:06X} it would run {} bytes past the end of the buffer. Nothing was changed.", data.len() - room));
+    }
+    let target = &mut buffer[offset..offset + data.len()];
+    let changed = target.iter().zip(data).filter(|(a, b)| a != b).count();
+    target.copy_from_slice(data);
+    Ok(changed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn place_overwrites_only_its_own_range() {
+        let mut buffer = vec![0xFF; 8];
+        assert_eq!(place(&mut buffer, 2, &[1, 0xFF, 3]), Ok(2));
+        assert_eq!(buffer, [0xFF, 0xFF, 1, 0xFF, 3, 0xFF, 0xFF, 0xFF]);
+        // up to the last byte is fine; one more is not, and changes nothing
+        assert_eq!(place(&mut buffer, 6, &[7, 8]), Ok(2));
+        let before = buffer.clone();
+        assert!(place(&mut buffer, 7, &[9, 9]).is_err());
+        assert!(place(&mut buffer, 8, &[9]).is_err());
+        assert!(place(&mut buffer, 0, &[]).is_err());
+        assert_eq!(buffer, before);
+    }
     #[test]
     fn sha1_abc() {
         let h = sha1(b"abc");

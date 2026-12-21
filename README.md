@@ -184,6 +184,11 @@ file's contents in place of a listed item. A shorter file leaves the rest of
 the item filled with `FF`. A longer one is accepted only when the space after
 the item is empty.
 
+**Put a file at an address.** **Buffer → Put a file at an address** copies a
+file's bytes over the buffer from the address you type. The buffer keeps its
+size, nothing after the file moves, and a file that would run past the end
+is refused.
+
 **Checksums.** Firmware often stores a checksum of a section, and rejects the
 section when it no longer matches. **Buffer → Checksums** (or **More → Find
 its checksum** in the Map tab) works out the common checksums of a range and

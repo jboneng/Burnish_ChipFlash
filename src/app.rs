@@ -320,6 +320,8 @@ enum FileAction {
     CompareOpen,
     /// Choose the file that replaces the map item in `replace_target`.
     ReplaceRegion,
+    /// Choose the file whose bytes go into the buffer at `place_target`.
+    PlaceFile,
     /// Choose the folder of a board notebook.
     NotebookFolder,
 }
@@ -348,6 +350,8 @@ struct Dialogs {
     goto: Option<String>,
     find: Option<(String, bool)>,
     fill: Option<(String, String, String)>,
+    /// The address, as typed, at which a file is about to be put.
+    place: Option<String>,
     sreg: Option<Vec<u8>>,
     about: bool,
     driver: bool,
@@ -410,6 +414,8 @@ pub struct App {
     notebook: Option<NotebookState>,
     /// The map item a chosen file will replace: offset, room and what it is.
     replace_target: Option<(usize, usize, String)>,
+    /// Where the file being chosen is put in the buffer.
+    place_target: Option<usize>,
     /// The last register dump of each I2C device, to show what changed.
     registers: std::collections::HashMap<u8, Vec<u8>>,
     search: SearchState,
@@ -458,6 +464,7 @@ impl App {
             notes: Vec::new(),
             notebook: None,
             replace_target: None,
+            place_target: None,
             registers: std::collections::HashMap::new(),
             search: SearchState::default(),
             dialogs: Dialogs::default(),
@@ -945,6 +952,7 @@ impl App {
             FileAction::ExtractFolder | FileAction::NotebookFolder => return,
             FileAction::CompareOpen => (false, "Open the dump to compare with", dumps(), String::new(), "bin"),
             FileAction::ReplaceRegion => (false, "Open the file to put in its place", vec![("All files", "*.*")], String::new(), "bin"),
+            FileAction::PlaceFile => (false, "Open the file to put in the buffer", vec![("All files", "*.*")], String::new(), "bin"),
             FileAction::Open => (
                 false,
                 "Open file",
@@ -994,6 +1002,7 @@ impl App {
             Ok(None) => {
                 self.pending_save = None;
                 self.replace_target = None;
+                self.place_target = None;
                 return;
             }
             Err(e) => {
@@ -1050,6 +1059,7 @@ impl App {
             FileAction::ExtractFolder => self.extract_all(&path),
             FileAction::NotebookFolder => self.open_notebook(&path, true),
             FileAction::ReplaceRegion => self.replace_region(&path),
+            FileAction::PlaceFile => self.place_file(&path),
             FileAction::CompareOpen => match crate::fileio::load(&path) {
                 Ok(data) => {
                     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
@@ -1954,6 +1964,10 @@ impl App {
                 }
                 if ui.add_enabled(has, egui::Button::new("Fill...")).clicked() {
                     self.dialogs.fill = Some(("FF".into(), "0".into(), format!("{:X}", self.buffer.len().saturating_sub(1))));
+                    ui.close();
+                }
+                if ui.add_enabled(has, egui::Button::new("Put a file at an address...")).on_hover_text("Copy a file's bytes over the buffer, starting at an address you choose. Nothing else is moved or changed.").clicked() {
+                    self.dialogs.place = Some(format!("{:06X}", self.hex.selection().0));
                     ui.close();
                 }
                 if ui.add_enabled(has, egui::Button::new("Clear (fill with FF)")).clicked() {
@@ -2863,6 +2877,38 @@ impl App {
             }
             if open {
                 self.dialogs.find = Some((text, as_hex));
+            }
+        }
+
+        if let Some(mut at) = self.dialogs.place.take() {
+            let mut open = true;
+            let mut choose = false;
+            egui::Window::new("Put a file at an address").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Address (hex)");
+                    ui.add(egui::TextEdit::singleline(&mut at).desired_width(90.0).font(egui::TextStyle::Monospace));
+                    if ui.button("From cursor").on_hover_text("Use the address selected in the Memory tab.").clicked() {
+                        at = format!("{:06X}", self.hex.selection().0);
+                    }
+                });
+                ui.weak("The file's bytes replace the bytes from that address on. The buffer keeps its size and nothing after the file moves.");
+                if ui.button("Choose the file...").clicked() {
+                    choose = true;
+                }
+            });
+            let mut keep = open;
+            if choose {
+                match usize::from_str_radix(at.trim().trim_start_matches("0x"), 16).ok().filter(|&a| a < self.buffer.len()) {
+                    Some(a) => {
+                        self.place_target = Some(a);
+                        self.open_dialog(FileAction::PlaceFile);
+                        keep = false;
+                    }
+                    None => self.log(LogKind::Warn, format!("The address has to be a hex number below {:06X}, the size of the buffer.", self.buffer.len())),
+                }
+            }
+            if keep {
+                self.dialogs.place = Some(at);
             }
         }
 
@@ -3854,6 +3900,36 @@ impl App {
         self.fwmap = None;
         self.edited();
         self.hex.goto(offset);
+    }
+
+    /// Copy a file's bytes over the buffer at the address chosen in the dialog.
+    fn place_file(&mut self, path: &std::path::Path) {
+        let Some(offset) = self.place_target.take() else { return };
+        let data = match crate::fileio::load(path) {
+            Ok(d) => d,
+            Err(e) => {
+                self.log(LogKind::Error, e);
+                return;
+            }
+        };
+        match crate::codec::place(&mut self.buffer, offset, &data) {
+            Ok(changed) => {
+                let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                let end = offset + data.len() - 1;
+                self.log(
+                    LogKind::Good,
+                    format!(
+                        "Put {name} ({} bytes) at {offset:06X}-{end:06X}; {changed} bytes changed. If a checksum covers them, Buffer > Checksums can bring that up to date. The chip is not changed until you write.",
+                        data.len()
+                    ),
+                );
+                self.fwmap = None;
+                self.edited();
+                self.hex.select(offset, end);
+                self.tab = Tab::Memory;
+            }
+            Err(e) => self.log(LogKind::Error, e),
+        }
     }
 
     // ------------------------------------------------------------ notebook

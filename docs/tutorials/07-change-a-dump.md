@@ -55,6 +55,12 @@ file.
 - A shorter file leaves the rest of the item filled with `FF`.
 - A longer file is accepted only when the space after the item is empty.
 
+**To put a file at any other place,** choose **Buffer → Put a file at an
+address...**, type the address (or press **From cursor**) and choose the
+file. Its bytes replace the bytes from that address on. The buffer keeps
+its size and nothing after the file moves; a file that would run past the
+end of the buffer is refused.
+
 Keep text the same length. A device usually finds the next thing by its
 position, so making one string longer pushes everything after it out of
 place. Pad a shorter string with zero bytes.
@@ -105,10 +111,9 @@ applies steps to a range and shows the start of the result.
    lets you look at it in the other tabs.
 
 The buffer itself is not changed by this window. To change such data, edit
-the result and apply the opposite steps to it. If the range is an item in
-the Map tab, put it back with **Replace with a file...**; the program has no
-way yet to put a file back at any other place. Unpacking run-length data
-has no opposite step in the program.
+the result, apply the opposite steps to it, and put it back at the address
+it came from with **Buffer → Put a file at an address...**. Unpacking
+run-length data has no opposite step in the program.
 
 ## Back to the start
 
