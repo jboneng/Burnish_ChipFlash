@@ -3407,7 +3407,7 @@ fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
-fn load_chip_db(settings: &Settings) -> (ChipDb, String) {
+pub(crate) fn load_chip_db(settings: &Settings) -> (ChipDb, String) {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Some(p) = &settings.chip_list {
         candidates.push(p.clone());

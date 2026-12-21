@@ -13,7 +13,9 @@ mod fileio;
 mod fwmap;
 mod hexview;
 mod icons;
+mod json;
 mod layout;
+mod mcp;
 mod notebook;
 mod notes;
 mod ops;
@@ -39,6 +41,12 @@ fn main() -> eframe::Result<()> {
     let mut extract_to: Option<PathBuf> = None;
     let mut pixels: Option<String> = None;
     let mut compare: Option<PathBuf> = None;
+    // `--mcp` serves AI agents over standard input and output instead of
+    // opening a window; `--allow-write` lets them change chips as well.
+    if args.iter().any(|a| a == "--mcp") {
+        mcp::serve(args.iter().any(|a| a == "--allow-write"));
+        return Ok(());
+    }
     let mut i = 1;
     while i < args.len() {
         if args[i] == "--tab" {

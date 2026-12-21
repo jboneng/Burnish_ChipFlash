@@ -59,6 +59,8 @@ microcontrollers) are shown in search results but marked "not yet supported".
 - Help for chips still on their board: combine several readings, slow the
   SPI clock, and advice when the board gets in the way
 - Board notebook: one folder per device for its dumps, notes and chip list
+- Works with AI agents: the program can serve as an MCP server, so an agent
+  can analyse dumps and read chips through it
 - Hex editor with find, fill and go-to
 - Opens binary and Intel HEX files; saves either format
 - Status register view and write for SPI flash
@@ -293,6 +295,42 @@ holds:
 While a notebook is open, every chip read is also saved into it. Untick
 **Save every chip read here** to stop that. The notebook that was open is
 opened again the next time the program starts.
+
+## Use with AI agents
+
+Started with `--mcp`, the program opens no window. It becomes a
+[Model Context Protocol](https://modelcontextprotocol.io) server on standard
+input and output, which lets an AI agent open a dump or read a chip and then
+analyse it with the same tools the window has: the firmware map, strings,
+byte search, extraction and unpacking, comparison, checksums, raw pictures
+and notes.
+
+Most agent programs take a setting like this one, with the path of the
+program on your computer:
+
+```json
+{
+  "mcpServers": {
+    "burnish-chipflash": {
+      "command": "C:\\Users\\<you>\\AppData\\Local\\Programs\\Burnish ChipFlash\\burnish-chipflash.exe",
+      "args": ["--mcp"]
+    }
+  }
+}
+```
+
+In Claude Code the same is done with
+`claude mcp add burnish-chipflash -- <path to the program> --mcp`.
+
+**The agent cannot change a chip unless you allow it.** As started above, it
+can detect, read and verify chips, scan the I2C bus and read registers, but
+the tools that write or erase a chip, and raw bus commands, are not offered.
+Add `--allow-write` after `--mcp` to offer them. A chip is then still backed
+up before it is written or erased, and the write is verified.
+
+The agent can read any file you could open and save files where it chooses,
+as any program you run can. Existing files are only replaced when the agent
+asks for that explicitly.
 
 ## Safety features
 
