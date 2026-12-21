@@ -22,7 +22,7 @@ system needs. Windows is the only system the program has been run on so far.
 
 New to the program? The [tutorials](docs/tutorials/README.md) walk through
 reading a chip, writing one safely, using the serial and bus consoles,
-exploring a dump, and working with an AI agent, step by step.
+exploring and changing a dump, and working with an AI agent, step by step.
 
 ## What it supports
 

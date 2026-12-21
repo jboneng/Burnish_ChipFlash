@@ -137,8 +137,8 @@ that colour in Memory. Notes are saved next to the dump, as
 
 ## Where to go from here
 
-The main [README](../../README.md) covers the rest: replacing an item in a
-dump, checksums, undoing simple scrambling with **Buffer → Transform a
-range**, and letting an AI agent use the same tools.
+[Change a dump](07-change-a-dump.md) covers editing: replacing an item,
+checksums, and undoing simple scrambling with **Buffer → Transform a
+range**. The main [README](../../README.md) describes every feature.
 
 - Next: [Use the program with an AI agent](06-use-with-an-ai-agent.md)

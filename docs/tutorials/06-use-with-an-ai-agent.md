@@ -119,6 +119,6 @@ reports, and look at that place yourself in the window.
 - **The agent cannot reach the programmer:** check that the window is
   closed, and see **Help → USB access** in the window for driver notes.
 
-## Back to the start
+## Next
 
-- [All tutorials](README.md)
+- [Change a dump](07-change-a-dump.md)
