@@ -99,6 +99,24 @@ const TOOLS: &[Tool] = &[
         schema: r#"{"type":"object","properties":{"path":{"type":"string","description":"The other dump"},"limit":{"type":"integer","description":"Most areas to list (default 50)"}},"required":["path"]}"#,
     },
     Tool {
+        name: "list_archive",
+        writes: false,
+        description: "List the files inside an archive in the buffer: cpio (as used for a Linux initramfs) or tar. Give the offset the firmware map shows for the archive. For a compressed archive, unpack it first with extract_item (unpack true), open the result, then list it. One line per file: index, mode, size, type, name.",
+        schema: r#"{"type":"object","properties":{"offset":{"type":["integer","string"],"description":"Offset of the archive (default 0)"},"filter":{"type":"string","description":"Only files whose name contains this"},"start":{"type":"integer"},"limit":{"type":"integer","description":"Most files to list (default 500)"}}}"#,
+    },
+    Tool {
+        name: "extract_file",
+        writes: false,
+        description: "Save one file from an archive in the buffer to a file on disk, by its index from list_archive (or by a name that matches exactly one file).",
+        schema: r#"{"type":"object","properties":{"offset":{"type":["integer","string"],"description":"Offset of the archive (default 0)"},"index":{"type":"integer"},"name":{"type":"string"},"path":{"type":"string"},"overwrite":{"type":"boolean"}},"required":["path"]}"#,
+    },
+    Tool {
+        name: "find_secrets",
+        writes: false,
+        description: "Scan the buffer for the things that matter most when working out what a device does: private keys and certificates, password hashes, Wi-Fi and login credentials, tokens and API keys, URLs, email and network addresses, and the lookup tables that reveal which cryptographic algorithms the firmware uses (AES, SHA, MD5, CRC-32). One line per find: offset, type, name, detail. These are leads matched by shape, not proof.",
+        schema: r#"{"type":"object","properties":{"kind":{"type":"string","description":"Only finds of this kind: keys, certificates, hashes, wifi, credentials, tokens, urls, emails, addresses, crypto. Omit for all."},"limit":{"type":"integer","description":"Most finds to list (default 200)"},"start":{"type":"integer","description":"Index of the first find to list (default 0)"}}}"#,
+    },
+    Tool {
         name: "checksums",
         writes: false,
         description: "Work out the common checksums (CRC-32 variants, Adler-32, CRC-16 variants, byte sums) of a range of the buffer, and report where one of them is stored elsewhere in the buffer.",
@@ -533,9 +551,112 @@ impl Session {
         self.map()?;
         let regions = &self.map.as_ref().ok_or("No map.")?.regions;
         let summary = crate::extract::save_all(&self.buffer, regions, &folder, &name)?;
-        let mut out = format!("Saved {} items and {} unpacked copies to {}. The file index.txt there lists them.", summary.saved, summary.unpacked, summary.folder.display());
+        let mut out = format!("Saved {} items, {} unpacked copies and {} files from archives to {}. The file index.txt there lists them.", summary.saved, summary.unpacked, summary.files, summary.folder.display());
         for problem in summary.problems.iter().take(10) {
-            out += &format!("\nNot unpacked: {problem}.");
+            out += &format!("\nProblem: {problem}.");
+        }
+        Ok(out)
+    }
+
+    /// The archive at `offset` and its file list, or a helpful error.
+    fn archive_at(&self, offset: usize) -> Res<(&[u8], crate::archive::Listing)> {
+        let d = self.data()?;
+        let body = d.get(offset..).filter(|b| !b.is_empty()).ok_or("That offset is past the end of the buffer.")?;
+        if crate::archive::identify(body).is_none() {
+            return Err(format!("There is no cpio or tar archive at {offset:X}. Use firmware_map to find one; for a compressed archive, unpack it first with extract_item and open the result."));
+        }
+        let listing = crate::archive::list(body).map_err(|e| format!("The archive at {offset:X} could not be read: {e}."))?;
+        Ok((body, listing))
+    }
+
+    fn list_archive(&mut self, args: &Value) -> Res<String> {
+        let offset = opt_usize(args, "offset", 0)?;
+        let start = opt_usize(args, "start", 0)?;
+        let limit = opt_usize(args, "limit", 500)?.clamp(1, 10_000);
+        let needle = arg(args, "filter").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+        let (_, listing) = self.archive_at(offset)?;
+        let entries = &listing.entries;
+        let matching: Vec<(usize, &crate::archive::Entry)> =
+            entries.iter().enumerate().filter(|(_, e)| needle.is_empty() || e.name.to_ascii_lowercase().contains(&needle)).collect();
+        let mut out = format!("{} files in the archive at {offset:X}; showing {} from index {start}. Columns: index, mode, size, type, name.\n", matching.len(), matching.len().saturating_sub(start).min(limit));
+        for (i, e) in matching.iter().skip(start).take(limit) {
+            out += &format!("{i}\t{:04o}\t{}\t{}\t{}\n", e.mode, e.size, e.kind.label(), e.name);
+        }
+        if start + limit < matching.len() {
+            out += &format!("More files follow: call again with start {}.\n", start + limit);
+        }
+        if let Some(problem) = &listing.problem {
+            out += &format!("The archive is cut off or damaged ({problem}); these are the files before that point.\n");
+        }
+        Ok(out)
+    }
+
+    fn extract_file(&mut self, args: &Value) -> Res<String> {
+        let offset = opt_usize(args, "offset", 0)?;
+        let path = PathBuf::from(need_str(args, "path")?);
+        let overwrite = flag(args, "overwrite", false);
+        let (body, listing) = self.archive_at(offset)?;
+        let entries = &listing.entries;
+        let entry = match (arg(args, "index").and_then(Value::as_usize), arg(args, "name").and_then(Value::as_str)) {
+            (Some(i), _) => entries.get(i).ok_or(format!("The archive has no file with index {i}; it holds {}.", entries.len()))?,
+            (None, Some(name)) => {
+                let hits: Vec<&crate::archive::Entry> = entries.iter().filter(|e| e.name == name).collect();
+                match hits.len() {
+                    1 => hits[0],
+                    0 => return Err(format!("No file is named exactly \"{name}\". Use list_archive to see the names.")),
+                    n => return Err(format!("{n} files are named \"{name}\". Use index instead.")),
+                }
+            }
+            (None, None) => return Err("Give the file to save as index or name.".into()),
+        };
+        let bytes = crate::archive::file_bytes(body, entry).ok_or("That file's data is no longer inside the buffer.")?;
+        write_new(&path, bytes, overwrite)?;
+        Ok(format!("Saved \"{}\" ({} bytes, {}) to {}.", entry.name, bytes.len(), entry.kind.label(), path.display()))
+    }
+
+    fn find_secrets(&mut self, args: &Value) -> Res<String> {
+        use crate::secrets::Kind;
+        let limit = opt_usize(args, "limit", 200)?.clamp(1, 5000);
+        let start = opt_usize(args, "start", 0)?;
+        let want = arg(args, "kind").and_then(Value::as_str).map(str::to_ascii_lowercase);
+        let only: Option<Kind> = match want.as_deref() {
+            None => None,
+            Some("keys") => Some(Kind::PrivateKey),
+            Some("certificates") => Some(Kind::Certificate),
+            Some("hashes") => Some(Kind::PasswordHash),
+            Some("wifi") => Some(Kind::WiFi),
+            Some("credentials") => Some(Kind::Credential),
+            Some("tokens") => Some(Kind::Token),
+            Some("urls") => Some(Kind::Url),
+            Some("emails") => Some(Kind::Email),
+            Some("addresses") => Some(Kind::Address),
+            Some("crypto") => Some(Kind::Crypto),
+            Some(other) => return Err(format!("Unknown kind \"{other}\". Use keys, certificates, hashes, wifi, credentials, tokens, urls, emails, addresses or crypto.")),
+        };
+        let digits = self.digits();
+        let scan = crate::secrets::scan(self.data()?);
+        let all = &scan.finds;
+        let finds: Vec<&crate::secrets::Find> = all.iter().filter(|f| only.is_none_or(|k| f.kind == k)).collect();
+        if finds.is_empty() {
+            return Ok(match &want {
+                Some(k) => format!("No finds of kind \"{k}\". Call find_secrets without a kind to see what there is."),
+                None => "Nothing matched. Keys, hashes and credentials turn up mostly in Linux-based firmware; a bare game or appliance dump may hold none.".into(),
+            });
+        }
+        let mut out = format!("{} finds", finds.len());
+        if only.is_none() {
+            let tally = crate::secrets::tally(all);
+            out += &format!(" ({})", tally.iter().map(|(k, n)| format!("{} {}", n, k.label().to_ascii_lowercase())).collect::<Vec<_>>().join(", "));
+        }
+        out += &format!("; showing {} from index {start}. These are leads matched by shape, not proof. Columns: offset (hex), type, name, detail.\n", finds.len().saturating_sub(start).min(limit));
+        for f in finds.iter().skip(start).take(limit) {
+            out += &format!("{:0digits$X}\t{}\t{}\t{}\n", f.offset, f.kind.label(), f.what, f.detail);
+        }
+        if start + limit < finds.len() {
+            out += &format!("More follow: call again with start {}.\n", start + limit);
+        }
+        if scan.capped {
+            out += &format!("The search stopped at its limit of {} finds, so finds in text towards the end of the buffer are missing. Keys and algorithm tables are always searched in full.\n", crate::secrets::MAX_FINDS);
         }
         Ok(out)
     }
@@ -909,6 +1030,9 @@ impl Session {
             "extract_item" => self.extract_item(args),
             "extract_all" => self.extract_all(args),
             "compare_dumps" => self.compare_dumps(args),
+            "find_secrets" => self.find_secrets(args),
+            "list_archive" => self.list_archive(args),
+            "extract_file" => self.extract_file(args),
             "checksums" => self.checksums(args),
             "render_pixels" => self.render_pixels(args),
             "list_notes" => self.list_notes(),
@@ -948,7 +1072,7 @@ impl Session {
                 let asked = params.get("protocolVersion").and_then(Value::as_str).unwrap_or("");
                 let version = VERSIONS.iter().copied().find(|v| *v == asked).unwrap_or(VERSIONS[0]);
                 let instructions = format!(
-                    "Burnish ChipFlash reads memory chips with a CH341A USB programmer and analyses firmware dumps. Start with open_dump (a file) or detect_chip then read_chip (a chip in the programmer); then firmware_map gives the overview, and find_strings, read_bytes, search_bytes, table_rows, extract_item and compare_dumps dig in; transform and render_pixels help with data in a format of the device's own. Offsets are hex in results and may be given as hex text such as 0x1000. The firmware map's guesses and the bus tools' hints are estimates. {}",
+                    "Burnish ChipFlash reads memory chips with a CH341A USB programmer and analyses firmware dumps. Start with open_dump (a file) or detect_chip then read_chip (a chip in the programmer); then firmware_map gives the overview, and find_strings, read_bytes, search_bytes, table_rows, extract_item and compare_dumps dig in; find_secrets gathers keys, credentials and crypto constants; transform and render_pixels help with data in a format of the device's own. Offsets are hex in results and may be given as hex text such as 0x1000. The firmware map's guesses and the bus tools' hints are estimates. {}",
                     if self.allow_write { "Writing and erasing chips is allowed in this session; both replace what a chip holds, so do either only when the user asks for it." } else { "This session is read-only: chips cannot be written or erased." }
                 );
                 reply(

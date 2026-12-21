@@ -50,6 +50,12 @@ microcontrollers) are shown in search results but marked "not yet supported".
 - Pixels view: show any part of a dump as a picture, to find images stored
   without a file format
 - Strings browser: lists the readable text in a dump, with a filter
+- Secrets view: gathers keys, password hashes, Wi-Fi and login details,
+  tokens, addresses and the fingerprints of cryptographic algorithms
+- Looks inside archives: browse and save the files in a cpio or tar image,
+  and pull the files out of nested ones when saving everything to a folder
+- Serial terminal: a console for a device's debug (UART) port, and a reader
+  that turns a boot loader's memory dump in the log into a buffer
 - Compare: two dumps side by side, with what differs picked out
 - Notes: name and colour areas of a dump and write down what they are
 - Changing a dump: replace an item with a file, bring a stored checksum up to
@@ -282,6 +288,66 @@ surrounding format is unknown.
 - Click an offset to select that string in the Memory tab. Right-click a
   string to copy it or its offset.
 - **Save list** writes the strings shown, with their offsets, to a text file.
+
+## Secrets view
+
+![The Secrets tab grouping finds from a made-up firmware image](docs/secrets.png)
+
+The **Secrets** tab gathers, in one place, the things worth looking at first:
+
+- Private keys and certificates, SSH keys, and OpenSSH or PuTTY key files.
+- Unix password hashes (`$1$`, `$5$`, `$6$`, bcrypt, yescrypt).
+- Wi-Fi names and keys, login names and password settings.
+- Tokens and API keys with a known shape (AWS, GitHub, JWT and others).
+- URLs, email addresses, and IP and MAC addresses.
+- The lookup tables and magic numbers that reveal which algorithms the
+  firmware uses: AES, SHA-256, SHA-1, MD5 and CRC-32.
+
+Chips above the row are grouped by type, with the private key and the
+password hashes marked in red. Click an offset to show it in Memory, and
+**Save list** writes the finds to a text file. These are leads matched by
+shape, not proof; a bare game or appliance dump may hold none, which is not a
+sign the search failed. The same search is a `find_secrets` tool for agents.
+
+## Looking inside archives
+
+A Linux-based device often keeps its files in a cpio image (the initramfs) or
+a tar archive. The firmware map lists one of these as a **cpio archive** or
+**tar archive** with the number of files it holds. **More → List files** on
+that row opens a window with every file: its permissions, size, type and
+name. Click a name to jump to its start in Memory, or **Save** to write a file
+out. For a compressed archive, unpack it first (**Unpack** in the map), open
+the result, and list that. An archive that is cut off or damaged part-way
+still lists the files before that point, and says so.
+
+**Save all** (in the Map tab) goes one level further: where an item unpacks
+to an archive, or is one, the files inside it are written into a subfolder
+too, so one click can lay out a whole root filesystem. Agents have
+`list_archive` and `extract_file` for the same job.
+
+## Serial terminal
+
+![The Serial tab](docs/serial.png)
+
+A CH341 switched to UART mode, like any USB-to-serial adapter, appears to the
+system as a serial port. The **Serial** tab is a plain terminal for a device's
+debug console:
+
+- Pick the port and baud rate (115200 is the usual debug speed) and
+  **Connect**. Power the board to watch its boot log.
+- Type a line and **Send**, choosing the line ending the device expects.
+- **Save log** keeps the transcript.
+- **Dump to buffer** reads the memory-dump lines a boot loader prints (the
+  `md` command and the common `address: hex words` form) and loads the bytes
+  into the buffer, so a device whose flash cannot be read in place can still
+  be dumped through its console. The rows are gathered as they arrive, so the
+  dump can be far longer than the log on screen.
+- A dump prints each word as a number, so on a little-endian device the
+  bytes of a word come out reversed. **Byte order** is worked out from the
+  text column beside the hex when the dump has one; otherwise set it by hand.
+
+This talks to the port through the operating system; it does not use the
+programmer's SPI path. It has not been tried against real hardware yet.
 
 ## Chips still on their board
 

@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod archive;
 mod backup;
 mod bus;
 mod ch341;
@@ -22,6 +23,8 @@ mod ops;
 mod pixels;
 mod platform;
 mod sfdp;
+mod secrets;
+mod serial;
 mod sizeprobe;
 mod transform;
 mod strings;
@@ -83,8 +86,8 @@ fn main() -> eframe::Result<()> {
         });
         match done {
             Ok(summary) => {
-                println!("Saved {} items and {} unpacked copies to {}", summary.saved, summary.unpacked, summary.folder.display());
-                summary.problems.iter().for_each(|p| eprintln!("Not unpacked: {p}"));
+                println!("Saved {} items, {} unpacked copies and {} files from archives to {}", summary.saved, summary.unpacked, summary.files, summary.folder.display());
+                summary.problems.iter().for_each(|p| eprintln!("Problem: {p}"));
                 return Ok(());
             }
             Err(e) => {

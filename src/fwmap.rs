@@ -148,6 +148,15 @@ fn measure(chunk: &[u8]) -> Block {
 fn le16(d: &[u8], at: usize) -> Option<u32> {
     Some(u32::from(u16::from_le_bytes(d.get(at..at + 2)?.try_into().ok()?)))
 }
+/// The details shown for an archive: how many files, and whether it ends early.
+fn archive_detail(count: usize, damaged: bool) -> String {
+    if damaged {
+        format!("{count} files readable; cut off or damaged after that")
+    } else {
+        format!("{count} files")
+    }
+}
+
 fn le32(d: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(d.get(at..at + 4)?.try_into().ok()?))
 }
@@ -256,10 +265,16 @@ pub fn scan(d: &[u8]) -> Vec<Region> {
     let mut ubi: Option<Run> = None;
     let mut env_end = 0usize;
     let mut packed_end = 0usize;
+    // An archive holds many headers of its own; once one is found, the scan
+    // skips its contents so each member is not reported as a separate archive.
+    let mut archive_end = 0usize;
 
     for i in 0..d.len() {
         // Nothing inside a checked compressed stream is a format of its own.
         if i < packed_end {
+            continue;
+        }
+        if i < archive_end {
             continue;
         }
         let rest = &d[i..];
@@ -319,6 +334,21 @@ pub fn scan(d: &[u8]) -> Vec<Region> {
                 }
             }
             b'A' if rest.starts_with(b"ANDROID!") => sc.add(i, None, "Android boot image", String::new()),
+            0x30 if rest.starts_with(b"070701") || rest.starts_with(b"070702") => {
+                if let Some((_, count, len, damaged)) = crate::archive::measure(rest) {
+                    sc.add(i, Some(len as u64), "cpio archive", archive_detail(count, damaged));
+                    archive_end = i + len;
+                }
+            }
+            b'u' if i >= 257 && rest.starts_with(b"ustar") => {
+                let start = i - 257;
+                if start >= archive_end {
+                    if let Some((_, count, len, damaged)) = crate::archive::measure(&d[start..]) {
+                        sc.add(start, Some(len as u64), "tar archive", archive_detail(count, damaged));
+                        archive_end = start + len;
+                    }
+                }
+            }
             b'E' if rest.starts_with(b"EFI PART") && le32(d, i + 8) == Some(0x0001_0000) => sc.add(i, None, "GPT partition table", String::new()),
             b'S' if rest.starts_with(b"SQLite format 3\0") => sc.add(i, None, "SQLite database", String::new()),
             b'P' if rest.starts_with(b"PK\x03\x04") && le16(d, i + 4).is_some_and(|v| v <= 63) => sc.add(i, None, "ZIP archive", String::new()),

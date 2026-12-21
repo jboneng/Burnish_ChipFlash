@@ -31,12 +31,64 @@ enum Tab {
     Memory,
     Map,
     Strings,
+    Secrets,
     Pixels,
     Compare,
     Notes,
     Bus,
+    Serial,
     Notebook,
     Wiring,
+}
+
+/// Which line ending the Serial tab adds to what you send.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Newline {
+    Lf,
+    Cr,
+    CrLf,
+    None,
+}
+
+impl Newline {
+    fn label(self) -> &'static str {
+        match self {
+            Newline::Lf => "add LF (\\n)",
+            Newline::Cr => "add CR (\\r)",
+            Newline::CrLf => "add CR LF",
+            Newline::None => "add nothing",
+        }
+    }
+    fn bytes(self) -> &'static str {
+        match self {
+            Newline::Lf => "\n",
+            Newline::Cr => "\r",
+            Newline::CrLf => "\r\n",
+            Newline::None => "",
+        }
+    }
+}
+
+/// State of the Serial (UART) tab.
+struct SerialState {
+    ports: Vec<String>,
+    selected: String,
+    baud: u32,
+    newline: Newline,
+    input: String,
+    log: String,
+    port: Option<crate::serial::Port>,
+    /// The memory-dump rows seen in what the port sent, gathered as they arrive.
+    dump: crate::serial::Collector,
+    /// The line being received, until its end arrives.
+    line: String,
+    order: crate::serial::WordOrder,
+}
+
+impl Default for SerialState {
+    fn default() -> SerialState {
+        SerialState { ports: crate::serial::ports(), selected: String::new(), baud: crate::serial::BAUDS[0], newline: Newline::Lf, input: String::new(), log: String::new(), port: None, dump: Default::default(), line: String::new(), order: crate::serial::WordOrder::Auto }
+    }
 }
 
 /// The dump the buffer is compared with.
@@ -114,6 +166,15 @@ struct StringsState {
     shown_for: (String, bool, bool),
 }
 
+/// The Secrets tab: the keys, credentials and crypto constants found in the
+/// buffer, with the fingerprint of the data they were found in.
+struct SecretsState {
+    fingerprint: u64,
+    finds: Vec<crate::secrets::Find>,
+    /// The search reached its limit and left out later text finds.
+    capped: bool,
+}
+
 /// Something to do with a region of the firmware map, chosen in the Map tab.
 enum MapAction {
     Jump(usize),
@@ -123,6 +184,7 @@ enum MapAction {
     Checksum(usize),
     Note(usize),
     Rows(usize),
+    Files(usize),
 }
 
 /// Bytes waiting for the user to choose where to save them.
@@ -157,6 +219,14 @@ struct MapState {
 
 /// A cheap fingerprint of the buffer: its length and a spread of sampled
 /// bytes. It notices a new or largely changed buffer, not a single edited byte.
+/// One fixed-width column of a hand-laid row.
+fn cell(ui: &mut egui::Ui, width: f32, height: f32, add: impl FnOnce(&mut egui::Ui)) {
+    ui.allocate_ui_with_layout(egui::vec2(width, height), Layout::left_to_right(Align::Center), |ui| {
+        ui.set_min_width(width);
+        add(ui);
+    });
+}
+
 fn buffer_fingerprint(data: &[u8]) -> u64 {
     let mut h = 0xCBF2_9CE4_8422_2325u64 ^ data.len() as u64;
     let step = (data.len() / 4096).max(1);
@@ -287,6 +357,19 @@ struct Dialogs {
     transform: Option<TransformState>,
     /// The offset table whose rows are shown, by its offset.
     table: Option<usize>,
+    /// The archive whose files are shown.
+    archive: Option<ArchiveView>,
+}
+
+/// The Archive window: the files inside one cpio or tar archive.
+struct ArchiveView {
+    offset: usize,
+    /// The fingerprint of the buffer the list was read from.
+    fingerprint: u64,
+    /// What stopped the list early, for a cut-off or damaged archive.
+    problem: Option<String>,
+    entries: Vec<crate::archive::Entry>,
+    filter: String,
 }
 
 pub struct ScreenshotPlan {
@@ -311,11 +394,15 @@ pub struct App {
     tab: Tab,
     fwmap: Option<MapState>,
     console: Console,
+    serial: SerialState,
     strings: Option<StringsState>,
     strings_query: String,
     strings_min: usize,
     strings_words_only: bool,
     strings_varied_only: bool,
+    secrets: Option<SecretsState>,
+    /// The kind of find the Secrets tab shows, or all kinds.
+    secrets_kind: Option<crate::secrets::Kind>,
     pixels: PixelView,
     pending_save: Option<PendingSave>,
     compare: Option<CompareState>,
@@ -357,11 +444,14 @@ impl App {
             tab: Tab::Memory,
             fwmap: None,
             console: Console { focus: true, ..Console::default() },
+            serial: SerialState::default(),
             strings: None,
             strings_query: String::new(),
             strings_min: 6,
             strings_words_only: true,
             strings_varied_only: true,
+            secrets: None,
+            secrets_kind: None,
             pixels: PixelView { start: 0, start_text: "000000".into(), width: 256, format: crate::pixels::Format::Rgb565Le, zoom: 1, palette_text: String::new(), palette_format: crate::pixels::Format::Rgb565Le, shown: None },
             pending_save: None,
             compare: None,
@@ -422,13 +512,22 @@ impl App {
                 app.fwmap = Some(MapState { fingerprint: buffer_fingerprint(&app.buffer), map: crate::fwmap::analyse(&app.buffer) });
                 app.dialogs.table = app.fwmap.as_ref().and_then(|m| m.map.tables.first()).map(|t| t.offset);
             }
+            Some("archive") if !app.buffer.is_empty() => {
+                app.tab = Tab::Map;
+                app.fwmap = Some(MapState { fingerprint: buffer_fingerprint(&app.buffer), map: crate::fwmap::analyse(&app.buffer) });
+                if let Some(index) = app.fwmap.as_ref().and_then(|m| m.map.regions.iter().position(|r| matches!(r.kind, "cpio archive" | "tar archive"))) {
+                    app.open_archive(index);
+                }
+            }
             Some("memory") => app.tab = Tab::Memory,
             Some("compare") => app.tab = Tab::Compare,
             Some("notes") => app.tab = Tab::Notes,
             Some("notebook") => app.tab = Tab::Notebook,
             Some("map") => app.tab = Tab::Map,
             Some("bus") => app.tab = Tab::Bus,
+            Some("serial") => app.tab = Tab::Serial,
             Some("strings") => app.tab = Tab::Strings,
+            Some("secrets") => app.tab = Tab::Secrets,
             Some("pixels") => app.tab = Tab::Pixels,
             Some("wiring") => app.tab = Tab::Wiring,
             _ => {}
@@ -993,12 +1092,12 @@ impl App {
         let name = self.file_name.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "buffer".into());
         match crate::extract::save_all(&self.buffer, &state.map.regions, parent, &name) {
             Ok(summary) => {
-                self.log(LogKind::Good, format!("Saved {} items and {} unpacked copies to {}. The file index.txt there lists them.", summary.saved, summary.unpacked, summary.folder.display()));
+                self.log(LogKind::Good, format!("Saved {} items, {} unpacked copies and {} files from archives to {}. The file index.txt there lists them.", summary.saved, summary.unpacked, summary.files, summary.folder.display()));
                 for problem in summary.problems.iter().take(5) {
-                    self.log(LogKind::Error, format!("Not unpacked: {problem}."));
+                    self.log(LogKind::Error, format!("Problem: {problem}."));
                 }
                 if summary.problems.len() > 5 {
-                    self.log(LogKind::Error, format!("{} more items could not be unpacked.", summary.problems.len() - 5));
+                    self.log(LogKind::Error, format!("{} more problems are not shown.", summary.problems.len() - 5));
                 }
                 if let Err(e) = platform::open_folder(&summary.folder) {
                     self.log(LogKind::Error, e);
@@ -1034,6 +1133,318 @@ impl App {
                 self.save_bytes(unpacked.data, name, format!("unpacked {} from {:06X}", packing.label(), at));
             }
             Err(e) => self.log(LogKind::Error, format!("Could not unpack the {} data at {:06X}: {e}.", packing.label(), at)),
+        }
+    }
+
+    /// The Secrets tab: keys, credentials, tokens, addresses and crypto
+    /// constants found in the buffer.
+    fn secrets_view(&mut self, ui: &mut egui::Ui) {
+        use crate::secrets::Kind;
+        if self.buffer.is_empty() {
+            ui.vertical_centered(|ui| {
+                ui.add_space(ui.available_height() * 0.3);
+                ui.label(RichText::new("Nothing to search yet").size(20.0).strong());
+                ui.add_space(4.0);
+                ui.weak("Read a chip or open a file. Keys, password hashes, Wi-Fi and login details, tokens, addresses and the fingerprints of cryptographic algorithms are gathered here.");
+            });
+            return;
+        }
+        let fingerprint = buffer_fingerprint(&self.buffer);
+        let mut rescan = false;
+        let mut save_list = false;
+        if !self.secrets.as_ref().is_some_and(|s| s.fingerprint == fingerprint) {
+            let scan = crate::secrets::scan(&self.buffer);
+            self.secrets = Some(SecretsState { fingerprint, finds: scan.finds, capped: scan.capped });
+        }
+        let Some(state) = &self.secrets else { return };
+        let tally = crate::secrets::tally(&state.finds);
+        let weak = ui.visuals().weak_text_color();
+
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let total = state.finds.len();
+            if ui.selectable_label(self.secrets_kind.is_none(), format!("All ({total})")).clicked() {
+                self.secrets_kind = None;
+            }
+            for (kind, n) in &tally {
+                if ui.selectable_label(self.secrets_kind == Some(*kind), format!("{} ({n})", kind.label())).clicked() {
+                    self.secrets_kind = Some(*kind);
+                }
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Rescan").on_hover_text("Search the buffer again after editing it.").clicked() {
+                    rescan = true;
+                }
+                if ui.add_enabled(total > 0, egui::Button::new("Save list...")).on_hover_text("Save the finds shown, with their offsets, to a text file.").clicked() {
+                    save_list = true;
+                }
+            });
+        });
+        if rescan {
+            // the next frame finds no list and searches again
+            self.secrets = None;
+            ui.ctx().request_repaint();
+            return;
+        }
+        if state.finds.is_empty() {
+            ui.add_space(8.0);
+            ui.label("Nothing was found.");
+            ui.weak("Keys, hashes and credentials turn up mostly in Linux-based firmware. A bare game or appliance dump may hold none, which is not a sign that the search failed.");
+            return;
+        }
+        ui.weak("These are leads matched by shape, not proof. Click an offset to show it in the Memory tab.");
+        if state.capped {
+            ui.colored_label(WARN, format!("The search stopped at its limit of {} finds, so finds in text towards the end of the buffer are missing. Keys and algorithm tables are always searched in full.", crate::secrets::MAX_FINDS));
+        }
+        ui.add_space(2.0);
+        ui.separator();
+
+        let shown: Vec<&crate::secrets::Find> = state.finds.iter().filter(|f| self.secrets_kind.is_none_or(|k| f.kind == k)).collect();
+        let digits = if self.buffer.len() > 1 << 24 { 8 } else { 6 };
+        let mut jump: Option<(usize, usize)> = None;
+        // rows of a fixed height, so only the ones in view are laid out
+        let row_height = 20.0;
+        let widths = [digits as f32 * 8.0 + 12.0, 170.0, 150.0];
+        ui.horizontal(|ui| {
+            for (h, w) in ["Offset", "Type", "Name"].into_iter().zip(widths) {
+                cell(ui, w, row_height, |ui| {
+                    ui.label(RichText::new(h).small().strong().color(weak));
+                });
+            }
+            ui.label(RichText::new("Detail").small().strong().color(weak));
+        });
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, row_height, shown.len(), |ui, rows| {
+            for f in &shown[rows] {
+                ui.horizontal(|ui| {
+                    ui.set_height(row_height);
+                    let danger = matches!(f.kind, Kind::PrivateKey | Kind::PasswordHash);
+                    cell(ui, widths[0], row_height, |ui| {
+                        if ui.link(RichText::new(format!("{:0digits$X}", f.offset)).monospace()).on_hover_text("Show in Memory").clicked() {
+                            jump = Some((f.offset, f.len));
+                        }
+                    });
+                    cell(ui, widths[1], row_height, |ui| {
+                        let label = RichText::new(f.kind.label());
+                        ui.add(egui::Label::new(if danger { label.color(BAD) } else { label }).truncate());
+                    });
+                    cell(ui, widths[2], row_height, |ui| {
+                        ui.add(egui::Label::new(f.what).truncate());
+                    });
+                    ui.add(egui::Label::new(RichText::new(&f.detail).monospace().size(11.5)).truncate()).on_hover_text(&f.detail);
+                });
+            }
+        });
+        if let Some((at, len)) = jump.filter(|j| j.0 < self.buffer.len()) {
+            self.hex.select(at, (at + len.max(1) - 1).min(self.buffer.len() - 1));
+            self.tab = Tab::Memory;
+        }
+        if save_list {
+            let mut text = format!("Finds in {}\r\n", self.file_name.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "the buffer".into()));
+            text += "These are leads matched by shape, not proof.\r\n\r\n";
+            for f in &shown {
+                text += &format!("{:0digits$X}\t{}\t{}\t{}\r\n", f.offset, f.kind.label(), f.what, f.detail);
+            }
+            self.save_bytes(text.into_bytes(), "secrets.txt".into(), "the list of finds".into());
+        }
+    }
+
+    /// Take in whatever the serial port sent since the last frame. This runs
+    /// every frame, whichever tab is shown, so nothing piles up unread and a
+    /// lost port is noticed at once.
+    fn poll_serial(&mut self, ctx: &egui::Context) {
+        let serial = &mut self.serial;
+        let Some(port) = &serial.port else { return };
+        let mut lost: Option<String> = None;
+        while let Ok(msg) = port.rx.try_recv() {
+            match msg {
+                crate::serial::FromPort::Data(bytes) => {
+                    for &b in &bytes {
+                        let c = match b {
+                            b'\r' => continue,
+                            0x20..=0x7E | b'\n' | b'\t' => b as char,
+                            _ => '.',
+                        };
+                        serial.log.push(c);
+                        if c == '\n' {
+                            serial.dump.push_line(&serial.line);
+                            serial.line.clear();
+                        } else if serial.line.len() < 4096 {
+                            serial.line.push(c);
+                        }
+                    }
+                }
+                crate::serial::FromPort::Closed(reason) => lost = Some(reason),
+            }
+        }
+        // keep the last part of a long log, cut at the start of a line
+        const KEEP: usize = 1 << 20;
+        if serial.log.len() > KEEP + (KEEP >> 3) {
+            let mut cut = serial.log.len() - KEEP;
+            while !serial.log.is_char_boundary(cut) {
+                cut += 1;
+            }
+            if let Some(line_end) = serial.log[cut..].find('\n') {
+                cut += line_end + 1;
+            }
+            serial.log.drain(..cut);
+        }
+        if let Some(reason) = lost {
+            self.serial.port = None;
+            self.log(LogKind::Warn, format!("The serial port closed: {reason}"));
+        }
+        // look again soon; less often while the Serial tab is not the one shown
+        let wait = if self.tab == Tab::Serial { 50 } else { 250 };
+        ctx.request_repaint_after(std::time::Duration::from_millis(wait));
+    }
+
+    /// The Serial tab: a terminal for a device's debug (UART) port, and a way
+    /// to pull a boot loader's memory dump into the buffer.
+    fn serial_view(&mut self, ui: &mut egui::Ui) {
+        let connected = self.serial.port.is_some();
+        let (mut connect, mut disconnect, mut refresh, mut clear, mut save, mut capture, mut send_now) = (false, false, false, false, false, false, false);
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled_ui(!connected, |ui| {
+                egui::ComboBox::from_id_salt("serial_port")
+                    .selected_text(if self.serial.selected.is_empty() { "(port)".to_string() } else { self.serial.selected.clone() })
+                    .show_ui(ui, |ui| {
+                        for p in &self.serial.ports {
+                            ui.selectable_value(&mut self.serial.selected, p.clone(), p);
+                        }
+                    });
+                if ui.button("Refresh").on_hover_text("List the serial ports again.").clicked() {
+                    refresh = true;
+                }
+                egui::ComboBox::from_id_salt("serial_baud").selected_text(format!("{} baud", self.serial.baud)).show_ui(ui, |ui| {
+                    for b in crate::serial::BAUDS {
+                        ui.selectable_value(&mut self.serial.baud, b, format!("{b} baud"));
+                    }
+                });
+            });
+            if connected {
+                if ui.button("Disconnect").clicked() {
+                    disconnect = true;
+                }
+                ui.colored_label(GOOD, format!("Connected to {}", self.serial.port.as_ref().map(|p| p.name()).unwrap_or("")));
+            } else if ui.add_enabled(!self.serial.selected.is_empty(), egui::Button::new("Connect")).clicked() {
+                connect = true;
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Clear").on_hover_text("Empty the log and forget the memory dump gathered so far.").clicked() {
+                    clear = true;
+                }
+                if ui.add_enabled(!self.serial.log.is_empty(), egui::Button::new("Save log...")).clicked() {
+                    save = true;
+                }
+                if ui.add_enabled(self.serial.dump.largest() > 0, egui::Button::new("Dump to buffer")).on_hover_text("Load the memory dump the device printed (as a boot loader's 'md' command does) into the buffer. The rows are gathered as they arrive, so a dump longer than the log shown here is still whole.").clicked() {
+                    capture = true;
+                }
+                egui::ComboBox::from_id_salt("serial_order").selected_text(self.serial.order.label()).show_ui(ui, |ui| {
+                    for order in crate::serial::WordOrder::ALL {
+                        ui.selectable_value(&mut self.serial.order, order, order.label());
+                    }
+                })
+                .response
+                .on_hover_text("A dump prints each word as a number, so on a little-endian device its bytes come out reversed. Automatic tells from the text column beside the hex, when the dump has one.");
+            });
+        });
+        ui.separator();
+
+        // the received text
+        let gathered = self.serial.dump.largest();
+        let height = ui.available_height() - if gathered > 0 { 112.0 } else { 90.0 };
+        egui::ScrollArea::vertical().stick_to_bottom(true).auto_shrink([false, false]).max_height(height.max(80.0)).show(ui, |ui| {
+            ui.add(egui::Label::new(RichText::new(&self.serial.log).monospace().size(12.0)).selectable(true).wrap());
+            if self.serial.log.is_empty() {
+                ui.weak("No data yet. A CH341 switched to UART mode, or any USB-to-serial adapter, shows up here as a port. Connect, then power the board to see its boot log. Untested on hardware so far.");
+            }
+        });
+        if gathered > 0 {
+            let more = if self.serial.dump.full() { " The limit was reached; later rows are left out." } else { "" };
+            ui.weak(format!("Memory dump seen so far: {gathered} bytes.{more}"));
+        }
+        ui.separator();
+
+        // the line to send
+        ui.horizontal(|ui| {
+            ui.label("Send:");
+            let edit = ui.add_enabled(connected, egui::TextEdit::singleline(&mut self.serial.input).desired_width(360.0).hint_text("a command for the device"));
+            if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                send_now = true;
+            }
+            if ui.add_enabled(connected, egui::Button::new("Send")).clicked() {
+                send_now = true;
+            }
+            egui::ComboBox::from_id_salt("serial_eol").selected_text(self.serial.newline.label()).show_ui(ui, |ui| {
+                for nl in [Newline::Lf, Newline::Cr, Newline::CrLf, Newline::None] {
+                    ui.selectable_value(&mut self.serial.newline, nl, nl.label());
+                }
+            });
+            ui.weak("the line ending to add");
+        });
+
+        if refresh {
+            self.serial.ports = crate::serial::ports();
+            if self.serial.ports.is_empty() {
+                self.log(LogKind::Info, "No serial ports were found. Plug in the adapter (a CH341 in UART mode, or another USB-to-serial adapter) and refresh.");
+            }
+        }
+        if connect {
+            match crate::serial::open(&self.serial.selected, self.serial.baud) {
+                Ok(port) => {
+                    self.log(LogKind::Good, format!("Opened {} at {} baud.", self.serial.selected, self.serial.baud));
+                    self.serial.port = Some(port);
+                }
+                Err(e) => self.log(LogKind::Error, e),
+            }
+        }
+        if disconnect {
+            self.serial.port = None;
+            self.log(LogKind::Info, "Serial port closed.");
+        }
+        if clear {
+            self.serial.log.clear();
+            self.serial.line.clear();
+            self.serial.dump = Default::default();
+        }
+        if send_now && self.serial.port.is_some() {
+            let mut line = std::mem::take(&mut self.serial.input);
+            line.push_str(self.serial.newline.bytes());
+            if let Some(port) = &self.serial.port {
+                if let Err(e) = port.send(line.as_bytes()) {
+                    self.log(LogKind::Error, e);
+                } else {
+                    // echo what we sent into the log so it reads as a transcript
+                    self.serial.log.push_str(&line);
+                }
+            }
+        }
+        if save {
+            self.save_bytes(self.serial.log.clone().into_bytes(), "serial-log.txt".into(), "the serial log".into());
+        }
+        if capture {
+            match self.serial.dump.best(self.serial.order) {
+                Some(dump) => {
+                    let n = dump.bytes.len();
+                    let full = self.serial.dump.full();
+                    self.buffer = dump.bytes;
+                    self.file_name = None;
+                    self.notes.clear();
+                    self.hex.goto(0);
+                    self.edited();
+                    self.tab = Tab::Memory;
+                    let others = if dump.runs > 1 { format!(" The device printed {} separate dumps; this is the largest.", dump.runs) } else { String::new() };
+                    self.log(LogKind::Good, format!("Read {n} bytes of a memory dump starting at {:08X} into the buffer.{others} Save it with File > Save.", dump.start));
+                    if !dump.order_known {
+                        self.log(LogKind::Warn, "The dump prints words of several bytes and has no text column to tell their byte order from, so they were taken as printed. If the text in the Strings tab looks scrambled, set the byte order to \"words reversed\" in the Serial tab and press Dump to buffer again.");
+                    } else if dump.order == crate::serial::WordOrder::LowFirst && self.serial.order == crate::serial::WordOrder::Auto {
+                        self.log(LogKind::Info, "The text column showed the device is little-endian, so the bytes of each printed word were reversed.");
+                    }
+                    if full {
+                        self.log(LogKind::Warn, "The dump reached the size limit; rows after that were left out.");
+                    }
+                }
+                None => self.log(LogKind::Warn, "No memory-dump lines have arrived. The reader expects lines of an address, then hex words, as a boot loader's 'md' command prints."),
+            }
         }
     }
 
@@ -1935,9 +2346,11 @@ impl App {
             ui.selectable_value(&mut self.tab, Tab::Memory, RichText::new("Memory").size(14.0));
             ui.selectable_value(&mut self.tab, Tab::Map, RichText::new("Map").size(14.0));
             ui.selectable_value(&mut self.tab, Tab::Strings, RichText::new("Strings").size(14.0));
+            ui.selectable_value(&mut self.tab, Tab::Secrets, RichText::new("Secrets").size(14.0));
             ui.selectable_value(&mut self.tab, Tab::Pixels, RichText::new("Pixels").size(14.0));
             ui.selectable_value(&mut self.tab, Tab::Compare, RichText::new("Compare").size(14.0));
             ui.selectable_value(&mut self.tab, Tab::Notes, RichText::new("Notes").size(14.0));
+            ui.selectable_value(&mut self.tab, Tab::Serial, RichText::new("Serial").size(14.0));
             if ui.selectable_value(&mut self.tab, Tab::Bus, RichText::new("Bus").size(14.0)).clicked() {
                 self.console.focus = true;
             }
@@ -2001,11 +2414,13 @@ impl App {
             }
             Tab::Map => self.firmware_map(ui),
             Tab::Strings => self.strings_browser(ui),
+            Tab::Secrets => self.secrets_view(ui),
             Tab::Pixels => self.pixel_view(ui),
             Tab::Compare => self.compare_view(ui),
             Tab::Notes => self.notes_view(ui),
             Tab::Notebook => self.notebook_view(ui),
             Tab::Bus => self.bus_console(ui),
+            Tab::Serial => self.serial_view(ui),
             Tab::Wiring => self.wiring(ui),
         }
     }
@@ -2237,6 +2652,10 @@ impl App {
                                     action = Some(MapAction::Rows(index));
                                     ui.close();
                                 }
+                                if matches!(r.kind, "cpio archive" | "tar archive") && ui.button("List files").on_hover_text("Browse and save the files inside this archive.").clicked() {
+                                    action = Some(MapAction::Files(index));
+                                    ui.close();
+                                }
                             });
                         });
                         ui.add(egui::Label::new(&r.detail).extend()).on_hover_text(&r.detail);
@@ -2272,6 +2691,7 @@ impl App {
                 }
             }
             Some(MapAction::Rows(index)) => self.dialogs.table = self.fwmap.as_ref().and_then(|s| s.map.regions.get(index)).map(|r| r.offset),
+            Some(MapAction::Files(index)) => self.open_archive(index),
             None => {}
         }
     }
@@ -2549,6 +2969,7 @@ impl App {
         self.checksum_window(ctx);
         self.transform_window(ctx);
         self.table_window(ctx);
+        self.archive_window(ctx);
 
         if self.dialogs.on_board {
             let mut open = true;
@@ -3251,6 +3672,97 @@ impl App {
 
     // ------------------------------------------------------------ table rows
 
+    /// Read the archive of a map region and open the Archive window on it.
+    fn open_archive(&mut self, index: usize) {
+        let Some(region) = self.fwmap.as_ref().and_then(|s| s.map.regions.get(index)).cloned() else { return };
+        let offset = region.offset;
+        let Some(body) = self.buffer.get(offset..) else { return };
+        match crate::archive::list(body) {
+            Ok(listing) => {
+                match &listing.problem {
+                    None => self.log(LogKind::Good, format!("The archive at {offset:06X} holds {} files.", listing.entries.len())),
+                    Some(problem) => self.log(LogKind::Warn, format!("The archive at {offset:06X} is cut off or damaged ({problem}); the {} files before that point are listed.", listing.entries.len())),
+                }
+                self.dialogs.archive = Some(ArchiveView { offset, fingerprint: buffer_fingerprint(&self.buffer), problem: listing.problem, entries: listing.entries, filter: String::new() });
+            }
+            Err(e) => self.log(LogKind::Error, format!("The archive at {offset:06X} could not be read: {e}.")),
+        }
+    }
+
+    /// The Archive window: the files inside one cpio or tar archive, with a
+    /// filter and a button to save each file.
+    fn archive_window(&mut self, ctx: &egui::Context) {
+        // The list describes the buffer it was read from. Once the buffer is
+        // another one, its offsets would point at the wrong bytes.
+        if self.dialogs.archive.as_ref().is_some_and(|v| v.fingerprint != buffer_fingerprint(&self.buffer)) {
+            self.dialogs.archive = None;
+            self.log(LogKind::Info, "The buffer changed, so the list of archive files was closed. Open it again from the Map tab.");
+        }
+        let Some(view) = &mut self.dialogs.archive else { return };
+        let offset = view.offset;
+        let mut open = true;
+        let mut save: Option<usize> = None;
+        let mut jump: Option<(usize, usize)> = None;
+        egui::Window::new(format!("Files in the archive at {offset:06X}")).id(egui::Id::unique("archive_files")).open(&mut open).collapsible(false).default_size([680.0, 420.0]).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Filter:");
+                ui.add(egui::TextEdit::singleline(&mut view.filter).hint_text("name contains").desired_width(220.0));
+                if ui.add_enabled(!view.filter.is_empty(), egui::Button::new("Clear").small()).clicked() {
+                    view.filter.clear();
+                }
+            });
+            let needle = view.filter.to_ascii_lowercase();
+            let shown: Vec<(usize, &crate::archive::Entry)> = view.entries.iter().enumerate().filter(|(_, e)| needle.is_empty() || e.name.to_ascii_lowercase().contains(&needle)).collect();
+            ui.weak(format!("{} of {} files. Click a name to show the start in Memory.", shown.len(), view.entries.len()));
+            if let Some(problem) = &view.problem {
+                ui.colored_label(WARN, format!("The archive is cut off or damaged ({problem}). These are the files before that point."));
+            }
+            ui.separator();
+            let mono = |s: String| RichText::new(s).monospace().size(11.5);
+            let height = ui.text_style_height(&egui::TextStyle::Body) + 4.0;
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, height, shown.len(), |ui, range| {
+                egui::Grid::new("archive_grid").num_columns(5).striped(true).spacing([12.0, 4.0]).show(ui, |ui| {
+                    for (i, e) in &shown[range] {
+                        ui.label(mono(format!("{:04o}", e.mode)));
+                        ui.label(mono(chipdb::human_size_approx(e.size as u64)));
+                        ui.label(RichText::new(e.kind.label()).small().color(ui.visuals().weak_text_color()));
+                        if ui.link(mono(e.name.clone())).clicked() {
+                            jump = Some((offset + e.data, e.size));
+                        }
+                        if e.kind == crate::archive::EntryKind::File && e.size > 0 {
+                            if ui.button("Save...").clicked() {
+                                save = Some(*i);
+                            }
+                        } else {
+                            ui.label("");
+                        }
+                        ui.end_row();
+                    }
+                });
+            });
+        });
+        let picked = save.and_then(|i| self.dialogs.archive.as_ref().and_then(|v| v.entries.get(i).cloned()).map(|e| (self.dialogs.archive.as_ref().unwrap().offset, e)));
+        if !open {
+            self.dialogs.archive = None;
+        }
+        if let Some((base, entry)) = picked {
+            // an edit too small to change the fingerprint may still have moved things:
+            // save only what the archive, read again now, still says is this file
+            let still_there = self.buffer.get(base..).and_then(|body| crate::archive::list(body).ok()).is_some_and(|l| l.entries.contains(&entry));
+            if !still_there {
+                self.dialogs.archive = None;
+                self.log(LogKind::Warn, "The archive is no longer the one that was listed, so nothing was saved. Open the list again from the Map tab.");
+            } else if let Some(bytes) = self.buffer.get(base + entry.data..base + entry.data + entry.size) {
+                let name = entry.name.rsplit(['/', '\\']).next().unwrap_or("file").to_string();
+                self.save_bytes(bytes.to_vec(), name, format!("\"{}\" from the archive at {base:06X}", entry.name));
+            }
+        }
+        if let Some((at, len)) = jump.filter(|j| j.0 < self.buffer.len()) {
+            self.hex.select(at, (at + len.max(1) - 1).min(self.buffer.len() - 1));
+            self.tab = Tab::Memory;
+        }
+    }
+
     /// The rows of one offset table of the firmware map.
     fn table_window(&mut self, ctx: &egui::Context) {
         let Some(offset) = self.dialogs.table else { return };
@@ -3650,6 +4162,7 @@ impl eframe::App for App {
         self.apply_theme(&ctx);
         self.poll_job();
         self.poll_file_dialog();
+        self.poll_serial(&ctx);
         self.probe_programmer();
         self.handle_shortcuts(&ctx);
         if self.busy() || self.pending_file.is_some() {
