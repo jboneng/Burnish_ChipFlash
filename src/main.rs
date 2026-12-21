@@ -2,6 +2,8 @@
 
 mod app;
 mod archive;
+mod jffs2;
+mod squashfs;
 mod backup;
 mod bus;
 mod ch341;
@@ -11,6 +13,8 @@ mod codec;
 mod compare;
 mod extract;
 mod fileio;
+#[cfg(test)]
+mod fs_samples;
 mod fwmap;
 mod hexview;
 mod icons;
@@ -86,7 +90,7 @@ fn main() -> eframe::Result<()> {
         });
         match done {
             Ok(summary) => {
-                println!("Saved {} items, {} unpacked copies and {} files from archives to {}", summary.saved, summary.unpacked, summary.files, summary.folder.display());
+                println!("Saved {} items, {} unpacked copies and {} files from archives and file systems to {}", summary.saved, summary.unpacked, summary.files, summary.folder.display());
                 summary.problems.iter().for_each(|p| eprintln!("Problem: {p}"));
                 return Ok(());
             }

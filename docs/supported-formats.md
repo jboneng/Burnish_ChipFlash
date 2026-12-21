@@ -17,7 +17,7 @@ The "Size known" column says how much is saved:
 | gzip | no | yes | Checked against its stored CRC-32 and length |
 | zlib | yes | yes | Listed only when it unpacks completely and its Adler-32 checksum matches |
 | LZMA (single stream with 13-byte header) | no | yes | Carries no checksum, so damage may go unnoticed |
-| XZ | no | no | |
+| XZ | no | yes | Checked against its CRC-32 when it has one. The code filters for x86, PowerPC, ARM, ARM Thumb and SPARC and the delta filter are undone; those for Itanium, ARM64 and RISC-V are not supported |
 | bzip2 | no | no | |
 | Zstandard | no | no | |
 | LZ4 (frame format) | no | no | |
@@ -27,8 +27,8 @@ Formats without unpacking can still be saved and unpacked with another tool.
 
 Unpacked output is limited to 256 MB.
 
-zlib streams inside a SquashFS, CramFS, JFFS2 or UBI area are not listed one
-by one, because such a file system is made of many of them.
+zlib, XZ and LZMA streams inside a SquashFS, CramFS, JFFS2 or UBI area are not
+listed one by one, because such a file system is made of many of them.
 
 ## Boot images and settings
 
@@ -42,16 +42,37 @@ by one, because such a file system is made of many of them.
 | TRX firmware image | yes | |
 | Android boot image | no | |
 
-## File systems
+## File systems and archives
 
-| Format | Size known | Notes |
+"List files" means **More → List files** shows the files inside, each can be
+saved, and **Save all** writes them all out.
+
+| Format | Size known | List files | Notes |
+|---|---|---|---|
+| SquashFS, little-endian | yes | yes | Version 4 only. Flags an image that runs past the end of the dump |
+| SquashFS, big-endian | no | no | |
+| JFFS2 | yes | yes | Either byte order. Reported as one run of nodes |
+| UBI | yes | no | Reported as one run of erase blocks |
+| CramFS | yes | no | |
+| ROMFS | yes | no | Shows the volume name |
+| cpio archive (`newc`) | yes | yes | |
+| tar archive (`ustar`) | yes | yes | |
+
+How the files inside may be packed:
+
+| File system | Read | Not read |
 |---|---|---|
-| SquashFS, little-endian | yes | Flags an image that runs past the end of the dump |
-| SquashFS, big-endian | no | |
-| JFFS2 | yes | Reported as one run of nodes |
-| UBI | yes | Reported as one run of erase blocks |
-| CramFS | yes | |
-| ROMFS | yes | Shows the volume name |
+| SquashFS | gzip, LZMA, LZO, XZ, LZ4, and blocks stored unpacked | Zstandard |
+| JFFS2 | zlib, rtime, LZO, LZMA, and data stored unpacked | rubin |
+
+Reading SquashFS packed with XZ has been checked against real router
+firmware. The other combinations have only been checked against small
+made-up images, and JFFS2 with LZMA is the least certain of them: it is not
+part of standard JFFS2 and no real image was at hand.
+
+In JFFS2, deleted files stay deleted, a renamed file is listed under its new
+name, and records that fail their checksum (as a power cut leaves behind) are
+left out and counted.
 
 ## PC firmware
 

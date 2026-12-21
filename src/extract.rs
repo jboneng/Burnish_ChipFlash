@@ -10,7 +10,7 @@ pub struct Summary {
     pub saved: usize,
     /// Unpacked copies written next to them.
     pub unpacked: usize,
-    /// Files written out of archives (cpio, tar), including nested ones.
+    /// Files written out of archives and file systems, including nested ones.
     pub files: usize,
     /// Items that could not be unpacked, with the reason.
     pub problems: Vec<String>,
@@ -41,7 +41,13 @@ fn save_archive(data: &[u8], parent: &Path, name: &str, problems: &mut Vec<Strin
         if entry.kind != crate::archive::EntryKind::File || entry.size == 0 {
             continue;
         }
-        let Some(bytes) = crate::archive::file_bytes(data, entry) else { continue };
+        let bytes = match listing.read(data, entry) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                failed.push(format!("{}: {e}", entry.name));
+                continue;
+            }
+        };
         // keep the path shape but make each part safe, and never climb out of the folder
         let safe: PathBuf = entry
             .name
@@ -64,7 +70,7 @@ fn save_archive(data: &[u8], parent: &Path, name: &str, problems: &mut Vec<Strin
             Some(up) => std::fs::create_dir_all(up),
             None => Ok(()),
         }
-        .and_then(|()| std::fs::write(&path, bytes));
+        .and_then(|()| std::fs::write(&path, &bytes));
         match written {
             Ok(()) => count += 1,
             Err(e) => failed.push(format!("{}: {e}", entry.name)),
@@ -112,8 +118,8 @@ pub fn save_all(d: &[u8], regions: &[Region], parent: &Path, name: &str) -> Resu
                 }
                 Err(e) => summary.problems.push(format!("{} at {:0digits$X}: {e}", r.kind, r.offset)),
             }
-        } else if matches!(r.kind, "cpio archive" | "tar archive") {
-            // an archive stored without compression: write its files out
+        } else if matches!(r.kind, "cpio archive" | "tar archive" | "SquashFS file system" | "JFFS2 file system") {
+            // an archive or file system stored as it is: write its files out
             summary.files += save_archive(bytes, &folder, &format!("{stem}_files"), &mut summary.problems)?;
         }
         index += &format!("{:0digits$X}\t{}\t{}\t{}\t{file}\t{unpacked_file}\n", r.offset, bytes.len(), r.kind, r.detail);

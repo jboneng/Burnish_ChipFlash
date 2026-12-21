@@ -365,9 +365,13 @@ struct Dialogs {
     archive: Option<ArchiveView>,
 }
 
-/// The Archive window: the files inside one cpio or tar archive.
+/// The Archive window: the files inside one archive or file system.
 struct ArchiveView {
     offset: usize,
+    /// "archive" or "file system".
+    noun: &'static str,
+    /// A file's contents are a plain range of the buffer.
+    plain: bool,
     /// The fingerprint of the buffer the list was read from.
     fingerprint: u64,
     /// What stopped the list early, for a cut-off or damaged archive.
@@ -522,7 +526,7 @@ impl App {
             Some("archive") if !app.buffer.is_empty() => {
                 app.tab = Tab::Map;
                 app.fwmap = Some(MapState { fingerprint: buffer_fingerprint(&app.buffer), map: crate::fwmap::analyse(&app.buffer) });
-                if let Some(index) = app.fwmap.as_ref().and_then(|m| m.map.regions.iter().position(|r| matches!(r.kind, "cpio archive" | "tar archive"))) {
+                if let Some(index) = app.fwmap.as_ref().and_then(|m| m.map.regions.iter().position(|r| matches!(r.kind, "cpio archive" | "tar archive" | "SquashFS file system" | "JFFS2 file system"))) {
                     app.open_archive(index);
                 }
             }
@@ -1102,7 +1106,7 @@ impl App {
         let name = self.file_name.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "buffer".into());
         match crate::extract::save_all(&self.buffer, &state.map.regions, parent, &name) {
             Ok(summary) => {
-                self.log(LogKind::Good, format!("Saved {} items, {} unpacked copies and {} files from archives to {}. The file index.txt there lists them.", summary.saved, summary.unpacked, summary.files, summary.folder.display()));
+                self.log(LogKind::Good, format!("Saved {} items, {} unpacked copies and {} files from archives and file systems to {}. The file index.txt there lists them.", summary.saved, summary.unpacked, summary.files, summary.folder.display()));
                 for problem in summary.problems.iter().take(5) {
                     self.log(LogKind::Error, format!("Problem: {problem}."));
                 }
@@ -2666,7 +2670,7 @@ impl App {
                                     action = Some(MapAction::Rows(index));
                                     ui.close();
                                 }
-                                if matches!(r.kind, "cpio archive" | "tar archive") && ui.button("List files").on_hover_text("Browse and save the files inside this archive.").clicked() {
+                                if matches!(r.kind, "cpio archive" | "tar archive" | "SquashFS file system" | "JFFS2 file system") && ui.button("List files").on_hover_text("Browse and save the files inside this item.").clicked() {
                                     action = Some(MapAction::Files(index));
                                     ui.close();
                                 }
@@ -3725,31 +3729,33 @@ impl App {
         let Some(body) = self.buffer.get(offset..) else { return };
         match crate::archive::list(body) {
             Ok(listing) => {
+                let noun = listing.format.noun();
                 match &listing.problem {
-                    None => self.log(LogKind::Good, format!("The archive at {offset:06X} holds {} files.", listing.entries.len())),
-                    Some(problem) => self.log(LogKind::Warn, format!("The archive at {offset:06X} is cut off or damaged ({problem}); the {} files before that point are listed.", listing.entries.len())),
+                    None => self.log(LogKind::Good, format!("The {noun} at {offset:06X} holds {} files and folders.", listing.entries.len())),
+                    Some(problem) => self.log(LogKind::Warn, format!("The {noun} at {offset:06X} is cut off or damaged ({problem}); the {} files that could be read are listed.", listing.entries.len())),
                 }
-                self.dialogs.archive = Some(ArchiveView { offset, fingerprint: buffer_fingerprint(&self.buffer), problem: listing.problem, entries: listing.entries, filter: String::new() });
+                self.dialogs.archive = Some(ArchiveView { offset, noun, plain: listing.plain(), fingerprint: buffer_fingerprint(&self.buffer), problem: listing.problem, entries: listing.entries, filter: String::new() });
             }
-            Err(e) => self.log(LogKind::Error, format!("The archive at {offset:06X} could not be read: {e}.")),
+            Err(e) => self.log(LogKind::Error, format!("The item at {offset:06X} could not be read: {e}.")),
         }
     }
 
-    /// The Archive window: the files inside one cpio or tar archive, with a
+    /// The Archive window: the files inside one archive or file system, with a
     /// filter and a button to save each file.
     fn archive_window(&mut self, ctx: &egui::Context) {
         // The list describes the buffer it was read from. Once the buffer is
         // another one, its offsets would point at the wrong bytes.
         if self.dialogs.archive.as_ref().is_some_and(|v| v.fingerprint != buffer_fingerprint(&self.buffer)) {
             self.dialogs.archive = None;
-            self.log(LogKind::Info, "The buffer changed, so the list of archive files was closed. Open it again from the Map tab.");
+            self.log(LogKind::Info, "The buffer changed, so the list of files was closed. Open it again from the Map tab.");
         }
         let Some(view) = &mut self.dialogs.archive else { return };
         let offset = view.offset;
+        let (noun, plain) = (view.noun, view.plain);
         let mut open = true;
         let mut save: Option<usize> = None;
         let mut jump: Option<(usize, usize)> = None;
-        egui::Window::new(format!("Files in the archive at {offset:06X}")).id(egui::Id::unique("archive_files")).open(&mut open).collapsible(false).default_size([680.0, 420.0]).show(ctx, |ui| {
+        egui::Window::new(format!("Files in the {noun} at {offset:06X}")).id(egui::Id::unique("archive_files")).open(&mut open).collapsible(false).default_size([680.0, 420.0]).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Filter:");
                 ui.add(egui::TextEdit::singleline(&mut view.filter).hint_text("name contains").desired_width(220.0));
@@ -3759,9 +3765,10 @@ impl App {
             });
             let needle = view.filter.to_ascii_lowercase();
             let shown: Vec<(usize, &crate::archive::Entry)> = view.entries.iter().enumerate().filter(|(_, e)| needle.is_empty() || e.name.to_ascii_lowercase().contains(&needle)).collect();
-            ui.weak(format!("{} of {} files. Click a name to show the start in Memory.", shown.len(), view.entries.len()));
+            let hint = if plain { "Click a name to show the file in Memory." } else { "The files are packed, so Memory shows where a file's packed data begins, not its contents." };
+            ui.weak(format!("{} of {} files. {hint}", shown.len(), view.entries.len()));
             if let Some(problem) = &view.problem {
-                ui.colored_label(WARN, format!("The archive is cut off or damaged ({problem}). These are the files before that point."));
+                ui.colored_label(WARN, format!("The {noun} is cut off or damaged ({problem}). These are the files that could be read."));
             }
             ui.separator();
             let mono = |s: String| RichText::new(s).monospace().size(11.5);
@@ -3772,8 +3779,10 @@ impl App {
                         ui.label(mono(format!("{:04o}", e.mode)));
                         ui.label(mono(chipdb::human_size_approx(e.size as u64)));
                         ui.label(RichText::new(e.kind.label()).small().color(ui.visuals().weak_text_color()));
-                        if ui.link(mono(e.name.clone())).clicked() {
-                            jump = Some((offset + e.data, e.size));
+                        if !plain && e.data == 0 {
+                            ui.label(mono(e.name.clone()));
+                        } else if ui.link(mono(e.name.clone())).clicked() {
+                            jump = Some((offset + e.data, if plain { e.size } else { 1 }));
                         }
                         if e.kind == crate::archive::EntryKind::File && e.size > 0 {
                             if ui.button("Save...").clicked() {
@@ -3794,13 +3803,17 @@ impl App {
         if let Some((base, entry)) = picked {
             // an edit too small to change the fingerprint may still have moved things:
             // save only what the archive, read again now, still says is this file
-            let still_there = self.buffer.get(base..).and_then(|body| crate::archive::list(body).ok()).is_some_and(|l| l.entries.contains(&entry));
-            if !still_there {
-                self.dialogs.archive = None;
-                self.log(LogKind::Warn, "The archive is no longer the one that was listed, so nothing was saved. Open the list again from the Map tab.");
-            } else if let Some(bytes) = self.buffer.get(base + entry.data..base + entry.data + entry.size) {
-                let name = entry.name.rsplit(['/', '\\']).next().unwrap_or("file").to_string();
-                self.save_bytes(bytes.to_vec(), name, format!("\"{}\" from the archive at {base:06X}", entry.name));
+            let body = self.buffer.get(base..).unwrap_or(&[]);
+            match crate::archive::list(body).ok().filter(|l| l.entries.contains(&entry)).map(|l| l.read(body, &entry).map(|bytes| bytes.into_owned())) {
+                None => {
+                    self.dialogs.archive = None;
+                    self.log(LogKind::Warn, format!("The {noun} is no longer the one that was listed, so nothing was saved. Open the list again from the Map tab."));
+                }
+                Some(Ok(bytes)) => {
+                    let name = entry.name.rsplit(['/', '\\']).next().unwrap_or("file").to_string();
+                    self.save_bytes(bytes, name, format!("\"{}\" from the {noun} at {base:06X}", entry.name));
+                }
+                Some(Err(e)) => self.log(LogKind::Error, format!("\"{}\" could not be read: {e}.", entry.name)),
             }
         }
         if let Some((at, len)) = jump.filter(|j| j.0 < self.buffer.len()) {

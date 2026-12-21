@@ -56,8 +56,9 @@ microcontrollers) are shown in search results but marked "not yet supported".
 - Strings browser: lists the readable text in a dump, with a filter
 - Secrets view: gathers keys, password hashes, Wi-Fi and login details,
   tokens, addresses and the fingerprints of cryptographic algorithms
-- Looks inside archives: browse and save the files in a cpio or tar image,
-  and pull the files out of nested ones when saving everything to a folder
+- Looks inside file systems and archives: browse and save the files in a
+  SquashFS or JFFS2 file system or a cpio or tar image, and write them all
+  out when saving everything to a folder
 - Serial terminal: a console for a device's debug (UART) port, and a reader
   that turns a boot loader's memory dump in the log into a buffer
 - Compare: two dumps side by side, with what differs picked out
@@ -318,20 +319,32 @@ password hashes marked in red. Click an offset to show it in Memory, and
 shape, not proof; a bare game or appliance dump may hold none, which is not a
 sign the search failed. The same search is a `find_secrets` tool for agents.
 
-## Looking inside archives
+## Looking inside archives and file systems
 
-A Linux-based device often keeps its files in a cpio image (the initramfs) or
-a tar archive. The firmware map lists one of these as a **cpio archive** or
-**tar archive** with the number of files it holds. **More → List files** on
-that row opens a window with every file: its permissions, size, type and
-name. Click a name to jump to its start in Memory, or **Save** to write a file
-out. For a compressed archive, unpack it first (**Unpack** in the map), open
-the result, and list that. An archive that is cut off or damaged part-way
-still lists the files before that point, and says so.
+A Linux-based device keeps its files in a file system (SquashFS or JFFS2 on
+most routers and cameras) or in a cpio or tar archive (the initramfs).
+**More → List files** on such a row of the firmware map opens a window with
+every file: its permissions, size, type and name. **Save** writes a file out,
+unpacking it on the way where the file system packs its files. For a
+compressed archive, unpack it first (**Unpack** in the map), open the result,
+and list that.
 
-**Save all** (in the Map tab) goes one level further: where an item unpacks
-to an archive, or is one, the files inside it are written into a subfolder
-too, so one click can lay out a whole root filesystem. Agents have
+- **SquashFS** version 4 is read with gzip, LZMA, LZO, XZ or LZ4 packing, not
+  Zstandard. XZ has been checked against real router firmware; the others
+  only against small made-up images.
+- **JFFS2** is read in either byte order with zlib, rtime, LZO or LZMA
+  packing. It has only been checked against small made-up images.
+- An archive that is cut off or damaged part-way still lists the files before
+  that point, and says so. A SquashFS image keeps its file list at the end,
+  so one that is cut short usually cannot be listed at all.
+- In an archive, clicking a name shows the file in Memory. In a file system
+  the files are packed, so Memory can only show where the packed data begins.
+
+**Save all** (in the Map tab) goes one level further: where an item is an
+archive or file system, or unpacks to one, the files inside it are written
+into a subfolder too, so one click can lay out a whole root file system.
+Links, device nodes and file owners are not recreated: only the plain files
+are written. Agents have
 `list_archive` and `extract_file` for the same job.
 
 ## Serial terminal

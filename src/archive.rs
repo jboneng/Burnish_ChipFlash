@@ -1,10 +1,14 @@
-//! Reading the archives that hold a device's files: cpio (the `newc` format
-//! Linux uses for its initramfs) and tar. Both keep their files one after
-//! another with a header in front of each, so the list of files and their
-//! contents can be read straight out of the buffer, no unpacking needed.
+//! Reading what holds a device's files: the cpio and tar archives (cpio in
+//! the `newc` format Linux uses for its initramfs), and the SquashFS and
+//! JFFS2 file systems. This module lists the files and hands out their
+//! contents; the two file systems have a module each for their own layout.
 //!
-//! This reads the buffer only. Where an archive is compressed, unpack it
-//! first (the firmware map marks what it can unpack) and read the result.
+//! An archive keeps its files one after another with a header in front of
+//! each, so a file's contents are a plain range of the buffer. A file system
+//! packs them, so they are unpacked when asked for.
+//!
+//! This reads the buffer only. Where an archive is itself compressed, unpack
+//! it first (the firmware map marks what it can unpack) and read the result.
 
 /// One file (or directory) inside an archive.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -17,6 +21,8 @@ pub struct Entry {
     pub kind: EntryKind,
     /// Unix permission bits, when the format records them.
     pub mode: u32,
+    /// How a file system finds this entry again; archives do not use it.
+    pub key: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,6 +61,18 @@ pub enum Format {
     CpioNewc,
     /// tar, the POSIX `ustar` format.
     Tar,
+    SquashFs,
+    Jffs2,
+}
+
+impl Format {
+    /// "archive" or "file system", for messages.
+    pub fn noun(self) -> &'static str {
+        match self {
+            Format::CpioNewc | Format::Tar => "archive",
+            Format::SquashFs | Format::Jffs2 => "file system",
+        }
+    }
 }
 
 /// Guard against a damaged header claiming a huge file count.
@@ -66,14 +84,29 @@ pub fn identify(d: &[u8]) -> Option<Format> {
         Some(Format::CpioNewc)
     } else if d.len() >= 512 && (&d[257..262] == b"ustar") {
         Some(Format::Tar)
+    } else if crate::squashfs::identify(d) {
+        Some(Format::SquashFs)
+    } else if crate::jffs2::identify(d) {
+        Some(Format::Jffs2)
     } else {
         None
     }
 }
 
-/// What reading an archive gave.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// How the contents of a listed file are found again.
+#[derive(Clone, Debug)]
+enum Reader {
+    /// The contents are a range of the buffer.
+    Plain,
+    SquashFs(crate::squashfs::Image),
+    Jffs2(crate::jffs2::Image),
+}
+
+/// What reading an archive or file system gave.
+#[derive(Clone, Debug)]
 pub struct Listing {
+    pub format: Format,
+    reader: Reader,
     pub entries: Vec<Entry>,
     /// How many bytes the archive spans, as far as it could be read.
     pub end: usize,
@@ -89,7 +122,17 @@ pub fn list(d: &[u8]) -> Result<Listing, String> {
     let listing = match identify(d) {
         Some(Format::CpioNewc) => cpio(d),
         Some(Format::Tar) => tar(d),
-        None => return Err("this is not a cpio or tar archive".into()),
+        Some(Format::SquashFs) => {
+            let (entries, image, end, problem) = crate::squashfs::list(d)?;
+            return Ok(Listing { format: Format::SquashFs, reader: Reader::SquashFs(image), entries, end, problem });
+        }
+        Some(Format::Jffs2) => {
+            let (entries, image, end, problem) = crate::jffs2::list(d)?;
+            return Ok(Listing { format: Format::Jffs2, reader: Reader::Jffs2(image), entries, end, problem });
+        }
+        // a SquashFS image in a layout this program does not read still deserves its own message
+        None if d.starts_with(b"hsqs") || d.starts_with(b"sqsh") => return Err(crate::squashfs::list(d).err().unwrap_or_else(|| "this file system could not be read".into())),
+        None => return Err("this is not a cpio or tar archive, nor a SquashFS or JFFS2 file system".into()),
     };
     match (&listing.problem, listing.entries.is_empty()) {
         (Some(problem), true) => Err(problem.clone()),
@@ -107,9 +150,28 @@ pub fn measure(d: &[u8]) -> Option<(Format, usize, usize, bool)> {
     (!listing.entries.is_empty()).then_some((format, listing.entries.len(), listing.end, listing.problem.is_some()))
 }
 
-/// The bytes of one entry's file data, from a list made by `list`.
+/// The bytes of one entry's file data, for an archive listed by `list`.
 pub fn file_bytes<'a>(d: &'a [u8], entry: &Entry) -> Option<&'a [u8]> {
     d.get(entry.data..entry.data.checked_add(entry.size)?)
+}
+
+impl Listing {
+    /// The contents of one listed file. `d` must be the data the list was
+    /// made from. An archive hands out a range of it; a file system unpacks.
+    pub fn read<'a>(&self, d: &'a [u8], entry: &Entry) -> Result<std::borrow::Cow<'a, [u8]>, String> {
+        use std::borrow::Cow;
+        match &self.reader {
+            Reader::Plain => file_bytes(d, entry).map(Cow::Borrowed).ok_or_else(|| "that file's data is no longer inside the buffer".to_string()),
+            Reader::SquashFs(image) => image.read(d, entry).map(Cow::Owned),
+            Reader::Jffs2(image) => image.read(d, entry).map(Cow::Owned),
+        }
+    }
+
+    /// True when a file's contents are a plain range of the data, so that
+    /// `Entry::data` says where they are.
+    pub fn plain(&self) -> bool {
+        matches!(self.reader, Reader::Plain)
+    }
 }
 
 fn round_up(n: usize, to: usize) -> usize {
@@ -153,7 +215,8 @@ fn walk(d: &[u8], header: usize, closing: usize, mut step: impl FnMut(usize) -> 
     if needs_closing && !closed && problem.is_none() {
         problem = Some("the archive ends without its closing entry".into());
     }
-    Listing { entries, end: pos.min(d.len()), problem }
+    let format = if header == 512 { Format::Tar } else { Format::CpioNewc };
+    Listing { format, reader: Reader::Plain, entries, end: pos.min(d.len()), problem }
 }
 
 // ----------------------------------------------------------------- cpio
@@ -186,7 +249,7 @@ fn cpio(d: &[u8]) -> Listing {
         if data_at + size > d.len() {
             return Err((format!("the file \"{name}\" runs past the end of the data"), d.len()));
         }
-        let entry = Entry { name, data: data_at, size, kind: EntryKind::from_mode(mode), mode: mode & 0o7777 };
+        let entry = Entry { name, data: data_at, size, kind: EntryKind::from_mode(mode), mode: mode & 0o7777, key: 0 };
         Ok(Some((Some(entry), round_up(data_at + size, 4))))
     };
     let mut listing = walk(d, 110, 0, step, true);
@@ -250,7 +313,7 @@ fn tar(d: &[u8]) -> Listing {
             _ => EntryKind::Other,
         };
         let mode = octal(pos + 100, 8).unwrap_or(0) as u32;
-        Ok(Some((Some(Entry { name: name.trim_end_matches('/').to_string(), data: data_at, size, kind, mode }), next)))
+        Ok(Some((Some(Entry { name: name.trim_end_matches('/').to_string(), data: data_at, size, kind, mode, key: 0 }), next)))
     };
     walk(d, 512, 1024, step, false)
 }

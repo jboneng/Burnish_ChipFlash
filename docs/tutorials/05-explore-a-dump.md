@@ -54,14 +54,18 @@ real tables are missed.
 For any other range, select the bytes in Memory and use **Buffer → Save
 selection to file**.
 
-## Step 4: Look inside an archive
+## Step 4: Look inside a file system or archive
 
-![The window listing the files inside an archive](img/archive.png)
+![The window listing the files inside a made-up archive](img/archive.png)
 
-A row named **cpio archive** or **tar archive** holds files. **More → List
-files** on that row opens a window with each file's permissions, size, type
-and name. Click a name to go to the file's start in Memory, or press
-**Save...** to write it out.
+A row named **SquashFS file system**, **JFFS2 file system**, **cpio archive**
+or **tar archive** holds files. **More → List files** on that row opens a
+window with each file's permissions, size, type and name. Press **Save...**
+to write a file out. On a router or camera this is where the programs,
+settings and web pages are.
+
+**Save all...** in the Map tab writes every file of each of them into a
+folder, which is the quickest way to look through a whole root file system.
 
 If the archive is compressed, unpack it first, open the result and list
 that. An archive that is cut off part-way still lists the files before that

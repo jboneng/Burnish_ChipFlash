@@ -107,14 +107,14 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "list_archive",
         writes: false,
-        description: "List the files inside an archive in the buffer: cpio (as used for a Linux initramfs) or tar. Give the offset the firmware map shows for the archive. For a compressed archive, unpack it first with extract_item (unpack true), open the result, then list it. One line per file: index, mode, size, type, name.",
-        schema: r#"{"type":"object","properties":{"offset":{"type":["integer","string"],"description":"Offset of the archive (default 0)"},"filter":{"type":"string","description":"Only files whose name contains this"},"start":{"type":"integer"},"limit":{"type":"integer","description":"Most files to list (default 500)"}}}"#,
+        description: "List the files inside an archive or file system in the buffer: cpio (as used for a Linux initramfs), tar, SquashFS (version 4) or JFFS2. Give the offset the firmware map shows for it. For a compressed archive, unpack it first with extract_item (unpack true), open the result, then list it. One line per file: index, mode, size, type, name.",
+        schema: r#"{"type":"object","properties":{"offset":{"type":["integer","string"],"description":"Offset of the archive or file system (default 0)"},"filter":{"type":"string","description":"Only files whose name contains this"},"start":{"type":"integer"},"limit":{"type":"integer","description":"Most files to list (default 500)"}}}"#,
     },
     Tool {
         name: "extract_file",
         writes: false,
-        description: "Save one file from an archive in the buffer to a file on disk, by its index from list_archive (or by a name that matches exactly one file).",
-        schema: r#"{"type":"object","properties":{"offset":{"type":["integer","string"],"description":"Offset of the archive (default 0)"},"index":{"type":"integer"},"name":{"type":"string"},"path":{"type":"string"},"overwrite":{"type":"boolean"}},"required":["path"]}"#,
+        description: "Save one file from an archive or file system in the buffer to a file on disk, by its index from list_archive (or by a name that matches exactly one file). Files in a file system are unpacked on the way.",
+        schema: r#"{"type":"object","properties":{"offset":{"type":["integer","string"],"description":"Offset of the archive or file system (default 0)"},"index":{"type":"integer"},"name":{"type":"string"},"path":{"type":"string"},"overwrite":{"type":"boolean"}},"required":["path"]}"#,
     },
     Tool {
         name: "find_secrets",
@@ -573,7 +573,7 @@ impl Session {
         self.map()?;
         let regions = &self.map.as_ref().ok_or("No map.")?.regions;
         let summary = crate::extract::save_all(&self.buffer, regions, &folder, &name)?;
-        let mut out = format!("Saved {} items, {} unpacked copies and {} files from archives to {}. The file index.txt there lists them.", summary.saved, summary.unpacked, summary.files, summary.folder.display());
+        let mut out = format!("Saved {} items, {} unpacked copies and {} files from archives and file systems to {}. The file index.txt there lists them.", summary.saved, summary.unpacked, summary.files, summary.folder.display());
         for problem in summary.problems.iter().take(10) {
             out += &format!("\nProblem: {problem}.");
         }
@@ -584,10 +584,10 @@ impl Session {
     fn archive_at(&self, offset: usize) -> Res<(&[u8], crate::archive::Listing)> {
         let d = self.data()?;
         let body = d.get(offset..).filter(|b| !b.is_empty()).ok_or("That offset is past the end of the buffer.")?;
-        if crate::archive::identify(body).is_none() {
-            return Err(format!("There is no cpio or tar archive at {offset:X}. Use firmware_map to find one; for a compressed archive, unpack it first with extract_item and open the result."));
+        if crate::archive::identify(body).is_none() && !body.starts_with(b"hsqs") && !body.starts_with(b"sqsh") {
+            return Err(format!("There is no cpio or tar archive, nor a SquashFS or JFFS2 file system, at {offset:X}. Use firmware_map to find one; for a compressed archive, unpack it first with extract_item and open the result."));
         }
-        let listing = crate::archive::list(body).map_err(|e| format!("The archive at {offset:X} could not be read: {e}."))?;
+        let listing = crate::archive::list(body).map_err(|e| format!("The item at {offset:X} could not be read: {e}."))?;
         Ok((body, listing))
     }
 
@@ -600,7 +600,8 @@ impl Session {
         let entries = &listing.entries;
         let matching: Vec<(usize, &crate::archive::Entry)> =
             entries.iter().enumerate().filter(|(_, e)| needle.is_empty() || e.name.to_ascii_lowercase().contains(&needle)).collect();
-        let mut out = format!("{} files in the archive at {offset:X}; showing {} from index {start}. Columns: index, mode, size, type, name.\n", matching.len(), matching.len().saturating_sub(start).min(limit));
+        let noun = listing.format.noun();
+        let mut out = format!("{} files in the {noun} at {offset:X}; showing {} from index {start}. Columns: index, mode, size, type, name.\n", matching.len(), matching.len().saturating_sub(start).min(limit));
         for (i, e) in matching.iter().skip(start).take(limit) {
             out += &format!("{i}\t{:04o}\t{}\t{}\t{}\n", e.mode, e.size, e.kind.label(), e.name);
         }
@@ -608,7 +609,7 @@ impl Session {
             out += &format!("More files follow: call again with start {}.\n", start + limit);
         }
         if let Some(problem) = &listing.problem {
-            out += &format!("The archive is cut off or damaged ({problem}); these are the files before that point.\n");
+            out += &format!("The {noun} is cut off or damaged ({problem}); these are the files that could be read.\n");
         }
         Ok(out)
     }
@@ -620,7 +621,7 @@ impl Session {
         let (body, listing) = self.archive_at(offset)?;
         let entries = &listing.entries;
         let entry = match (arg(args, "index").and_then(Value::as_usize), arg(args, "name").and_then(Value::as_str)) {
-            (Some(i), _) => entries.get(i).ok_or(format!("The archive has no file with index {i}; it holds {}.", entries.len()))?,
+            (Some(i), _) => entries.get(i).ok_or(format!("There is no file with index {i}; the list holds {}.", entries.len()))?,
             (None, Some(name)) => {
                 let hits: Vec<&crate::archive::Entry> = entries.iter().filter(|e| e.name == name).collect();
                 match hits.len() {
@@ -631,8 +632,8 @@ impl Session {
             }
             (None, None) => return Err("Give the file to save as index or name.".into()),
         };
-        let bytes = crate::archive::file_bytes(body, entry).ok_or("That file's data is no longer inside the buffer.")?;
-        write_new(&path, bytes, overwrite)?;
+        let bytes = listing.read(body, entry).map_err(|e| format!("\"{}\" could not be read: {e}.", entry.name))?;
+        write_new(&path, &bytes, overwrite)?;
         Ok(format!("Saved \"{}\" ({} bytes, {}) to {}.", entry.name, bytes.len(), entry.kind.label(), path.display()))
     }
 

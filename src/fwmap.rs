@@ -302,7 +302,10 @@ pub fn scan(d: &[u8]) -> Vec<Region> {
             b'L' if rest.starts_with(b"Linux version ") && d.get(i + 14).is_some_and(u8::is_ascii_digit) => sc.add_banner(i, "Linux kernel", text_at(d, i, 60)),
             0x1F if rest.starts_with(&[0x1F, 0x8B, 0x08]) => gzip(&mut sc, i),
             0x5D if rest.starts_with(&[0x5D, 0x00, 0x00]) => lzma(&mut sc, i),
-            0xFD if rest.starts_with(&[0xFD, b'7', b'z', b'X', b'Z', 0x00]) => sc.add(i, None, "XZ compressed data", String::new()),
+            0xFD if rest.starts_with(&[0xFD, b'7', b'z', b'X', b'Z', 0x00]) => {
+                sc.add(i, None, "XZ compressed data", String::new());
+                sc.packed(Packing::Xz, i);
+            }
             b'B' if rest.starts_with(b"BZh") && d.get(i + 3).is_some_and(|b| (b'1'..=b'9').contains(b)) && d.get(i + 4..i + 10) == Some(&[0x31, 0x41, 0x59, 0x26, 0x53, 0x59]) => {
                 sc.add(i, None, "bzip2 compressed data", String::new())
             }
@@ -371,7 +374,7 @@ pub fn scan(d: &[u8]) -> Vec<Region> {
         .filter(|r| matches!(r.kind, "SquashFS file system" | "CramFS file system" | JFFS2 | UBI))
         .filter_map(|r| r.len.map(|len| r.offset..r.offset + len))
         .collect();
-    sc.out.retain(|r| r.kind != ZLIB || !systems.iter().any(|s| s.contains(&r.offset)));
+    sc.out.retain(|r| !matches!(r.kind, ZLIB | "XZ compressed data" | "LZMA compressed data") || !systems.iter().any(|s| s.start < r.offset && r.offset < s.end));
     sc.out
 }
 
@@ -844,7 +847,7 @@ mod tests {
         assert_eq!(found[3].len, Some(0x200));
         assert_eq!(found[0].unpack, Some((Packing::Gzip, 0x010)));
         assert_eq!(found[1].unpack, Some((Packing::Lzma, 0x100)));
-        assert_eq!(found[2].unpack, None);
+        assert_eq!(found[2].unpack, Some((Packing::Xz, 0x200)));
         // a region without a stated length is saved up to the next one
         assert_eq!(found[0].extent(found[1].offset), 0x010..0x100);
         assert_eq!(found[3].extent(found[4].offset), 0x300..0x500);
