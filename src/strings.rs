@@ -93,6 +93,22 @@ pub fn looks_like_text(data: &[u8], found: &Found) -> bool {
     longest >= 3 && plain * 10 >= total * 7
 }
 
+/// Whether the string is more than a character or two repeated, or a short
+/// pattern repeated. Such runs come from padding, fill patterns and
+/// pictures, not from text. A run of one character counts once, so text
+/// with padding behind it is kept.
+pub fn varied(data: &[u8], found: &Found) -> bool {
+    let bytes = data.get(found.offset..found.offset + found.len).unwrap_or(&[]);
+    let chars: Vec<u8> = bytes.iter().step_by(if found.wide { 2 } else { 1 }).copied().collect();
+    let n = chars.len();
+    let mut seen = [false; 256];
+    chars.iter().for_each(|&c| seen[c as usize] = true);
+    if seen.iter().filter(|&&s| s).count() < n.min(4) {
+        return false;
+    }
+    !(1..=8).filter(|p| p * 3 <= n).any(|p| (p..n).filter(|&i| chars[i] == chars[i - p]).count() * 10 >= (n - p) * 9)
+}
+
 /// Whether the string contains `needle`, ignoring letter case. `needle` must be lower case.
 pub fn contains(data: &[u8], found: &Found, needle: &[u8]) -> bool {
     if needle.is_empty() {
@@ -139,6 +155,19 @@ mod tests {
         assert_eq!(kept, ["/etc/passwd", "ipaddr=192.168.1.1"]);
         assert!(find(&[], 4).is_empty());
         assert!(find(&[0u8; 64], 4).is_empty());
+    }
+
+    #[test]
+    fn repeated_characters_and_patterns_are_not_varied() {
+        let check = |s: &[u8]| varied(s, &Found { offset: 0, len: s.len(), wide: false });
+        for run in [&b"AAAAAAAAAAAA"[..], b"UUUUUUUUUUUUUUUUUUUUUUUUUUUUUUUU", b"0000000000", b"ababababababab", b"xxxxxxxxyyyyyyyy", b"0x00000000", b"abcdabcdabcdabcdabcd", b"0123456701234567012345670123", b"00:00:00:00"] {
+            assert!(!check(run), "{}", String::from_utf8_lossy(run));
+        }
+        for text in [&b"bootargs=console=ttyS0"[..], b"/etc/passwd", b"ipaddr=192.168.1.1", b"Mississippi", b"ttyS0", b"CONFIG          ", b"version 2 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", b"0123456789ABCDEF", b"The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog."] {
+            assert!(check(text), "{}", String::from_utf8_lossy(text));
+        }
+        let wide: Vec<u8> = b"SSSSSSSS".iter().flat_map(|&c| [c, 0]).collect();
+        assert!(!varied(&wide, &Found { offset: 0, len: wide.len(), wide: true }));
     }
 
     #[test]

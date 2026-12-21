@@ -53,8 +53,14 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "firmware_map",
         writes: false,
-        description: "List what the buffer holds: recognised boot images, file systems, compressed data, keys and pictures, plus best guesses for sections in no known format (marked 'guess'). One line per item: offset, size, type, details. Offsets are hex.",
+        description: "List what the buffer holds: recognised boot images, file systems, compressed data, keys and pictures, plus best guesses for sections in no known format (marked 'guess'). One line per item: offset, size, type, details. Offsets are hex. For an 'Offset table' item, table_rows lists its rows with the names and sizes they carry.",
         schema: r#"{"type":"object","properties":{"start":{"type":"integer","description":"Index of the first item to list (default 0)"},"limit":{"type":"integer","description":"Most items to list (default 200)"}}}"#,
+    },
+    Tool {
+        name: "table_rows",
+        writes: false,
+        description: "List the rows of an offset table from the firmware map: where each row points, the size and name the row carries when the table has such fields, and what the map found at that place. Names and sizes are worked out from the shape of the rows and are estimates.",
+        schema: r#"{"type":"object","properties":{"offset":{"type":["integer","string"],"description":"Offset of the table as listed by firmware_map"},"start":{"type":"integer","description":"Index of the first row to list (default 0)"},"limit":{"type":"integer","description":"Most rows to list (default 200)"}},"required":["offset"]}"#,
     },
     Tool {
         name: "read_bytes",
@@ -65,8 +71,8 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "find_strings",
         writes: false,
-        description: "List readable text in the buffer with its offsets. A filter keeps only strings containing it, in any letter case.",
-        schema: r#"{"type":"object","properties":{"filter":{"type":"string"},"min_length":{"type":"integer","description":"Shortest string, in characters (default 6)"},"words_only":{"type":"boolean","description":"Hide strings that look like chance bytes (default true)"},"from_offset":{"type":["integer","string"],"description":"Skip strings before this address"},"limit":{"type":"integer","description":"Most strings to list (default 100)"}}}"#,
+        description: "List readable text in the buffer with its offsets. A filter keeps only strings containing it, in any letter case. Runs of one repeated character or short pattern are left out unless varied_only is false.",
+        schema: r#"{"type":"object","properties":{"filter":{"type":"string"},"min_length":{"type":"integer","description":"Shortest string, in characters (default 6)"},"words_only":{"type":"boolean","description":"Hide strings that look like chance bytes (default true)"},"varied_only":{"type":"boolean","description":"Hide runs of a repeated character or short repeated pattern, as padding and pictures produce (default true)"},"from_offset":{"type":["integer","string"],"description":"Skip strings before this address"},"limit":{"type":"integer","description":"Most strings to list (default 100)"}}}"#,
     },
     Tool {
         name: "search_bytes",
@@ -101,8 +107,14 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "render_pixels",
         writes: false,
-        description: "Draw part of the buffer as a raw picture and save it as a PNG, to look for images stored without a file format. Formats: mono, grey, rgb565, rgb565be, rgb, bgr, rgba, bgra. Without a width, the best-fitting one is guessed.",
-        schema: r#"{"type":"object","properties":{"offset":{"type":["integer","string"]},"width":{"type":"integer","description":"Pixels per row"},"format":{"type":"string"},"rows":{"type":"integer","description":"Most rows to draw (default 512)"},"path":{"type":"string","description":"PNG file to write"},"overwrite":{"type":"boolean"}},"required":["offset","path"]}"#,
+        description: "Draw part of the buffer as a raw picture and save it as a PNG, to look for images stored without a file format. Formats: mono, grey, rgb565, rgb565be, rgb, bgr, rgba, bgra, and index4 and index8, whose pixels pick colours from a palette: give palette_offset for a list of 16 or 256 colours in the buffer, or shades of grey are used. Without a width, the best-fitting one is guessed.",
+        schema: r#"{"type":"object","properties":{"offset":{"type":["integer","string"]},"width":{"type":"integer","description":"Pixels per row"},"format":{"type":"string"},"palette_offset":{"type":["integer","string"],"description":"Where the list of colours for index4 or index8 starts"},"palette_format":{"type":"string","description":"How each colour of the palette is stored: rgb565 (default), rgb565be, rgb, bgr, rgba or bgra"},"rows":{"type":"integer","description":"Most rows to draw (default 512)"},"path":{"type":"string","description":"PNG file to write"},"overwrite":{"type":"boolean"}},"required":["offset","path"]}"#,
+    },
+    Tool {
+        name: "transform",
+        writes: false,
+        description: "Apply simple steps to a range of the buffer, to undo the light scrambling or packing of a custom format, and show the start of the result. Steps, applied in order: xor <hex bytes> (a key that repeats), add <hex byte>, sub <hex byte>, not, rol <bits>, ror <bits>, swap <2|3|4|8> (reverse each group of bytes), nibbles, bitrev, unrle packbits, unrle count-value [value bytes], unrle value-count [value bytes]. The buffer itself is not changed. With path the result is saved to a file; with as_buffer true the result becomes the current buffer, so that find_strings, firmware_map and render_pixels work on it (open_dump brings the original back).",
+        schema: r#"{"type":"object","properties":{"offset":{"type":["integer","string"]},"length":{"type":"integer","description":"Number of bytes (default: to the end of the buffer)"},"steps":{"type":"array","items":{"type":"string"},"description":"Such as [\"xor 5A\", \"unrle packbits\"]"},"path":{"type":"string","description":"File to save the result to"},"overwrite":{"type":"boolean"},"as_buffer":{"type":"boolean"}},"required":["offset","steps"]}"#,
     },
     Tool {
         name: "list_notes",
@@ -341,6 +353,68 @@ impl Session {
         Ok(out)
     }
 
+    fn table_rows(&mut self, args: &Value) -> Res<String> {
+        let offset = need_usize(args, "offset")?;
+        let start = opt_usize(args, "start", 0)?;
+        let limit = opt_usize(args, "limit", 200)?.clamp(1, 2000);
+        let digits = self.digits();
+        let map = self.map()?;
+        let Some(table) = map.tables.iter().find(|t| t.offset == offset) else {
+            let known: Vec<String> = map.tables.iter().take(20).map(|t| format!("{:0digits$X}", t.offset)).collect();
+            return Err(if known.is_empty() { "The firmware map found no offset tables in this buffer.".to_string() } else { format!("The firmware map lists no offset table at {offset:X}. It lists tables at: {}.", known.join(", ")) });
+        };
+        let names = match table.names {
+            Some(how) => format!("Names are {how}."),
+            None => "No names were found in or through the rows.".to_string(),
+        };
+        let mut out = format!(
+            "{} rows of {} bytes, offsets counted from {:0digits$X}; showing {} from row {start}. {names} Columns: row, where the row is, where it points, size, name, what the map lists there.\n",
+            table.rows.len(),
+            table.stride,
+            table.base,
+            table.rows.len().saturating_sub(start).min(limit)
+        );
+        for (i, row) in table.rows.iter().enumerate().skip(start).take(limit) {
+            let there = map.regions.iter().find(|r| r.offset == row.target && r.kind != crate::layout::ENTRY).map_or("", |r| r.kind);
+            let size = row.size.map(|n| n.to_string()).unwrap_or_else(|| "-".into());
+            out += &format!("{i}\t{:0digits$X}\t{:0digits$X}\t{size}\t{}\t{there}\n", row.at, row.target, row.name.as_deref().unwrap_or("-"));
+        }
+        if start + limit < table.rows.len() {
+            out += &format!("More rows follow: call again with start {}.\n", start + limit);
+        }
+        Ok(out)
+    }
+
+    fn transform(&mut self, args: &Value) -> Res<String> {
+        let d = self.data()?;
+        let offset = need_usize(args, "offset")?;
+        if offset >= d.len() {
+            return Err("That offset is past the end of the buffer.".into());
+        }
+        let length = opt_usize(args, "length", d.len() - offset)?;
+        let end = offset.checked_add(length).filter(|&e| e <= d.len() && length > 0).ok_or("That range is not inside the buffer.")?;
+        let lines: Vec<&str> = arg(args, "steps").and_then(Value::as_array).ok_or("\"steps\" is needed: a list of steps such as \"xor 5A\".")?.iter().filter_map(Value::as_str).collect();
+        let steps = crate::transform::parse_all(lines.iter().copied())?;
+        let result = crate::transform::apply(&steps, d[offset..end].to_vec()).map_err(|e| format!("The steps could not be applied: {e}."))?;
+        if result.is_empty() {
+            return Err("The steps leave no data.".into());
+        }
+        let mut out = format!("{length} bytes from {offset:X} give {} bytes. They start:\n", result.len());
+        for (i, row) in result[..result.len().min(64)].chunks(16).enumerate() {
+            out += &format!("{:06X}  {:<47}  |{}|\n", i * 16, hex(row), ascii(row));
+        }
+        if let Some(path) = arg(args, "path").and_then(Value::as_str).filter(|p| !p.is_empty()) {
+            write_new(Path::new(path), &result, flag(args, "overwrite", false))?;
+            out += &format!("Saved to {path}.\n");
+        }
+        if flag(args, "as_buffer", false) {
+            let source = format!("{length} bytes from {offset:X} of {}, after: {}", self.source, lines.join(", "));
+            self.set_buffer(result, source, None);
+            out += "The result is now the current buffer; its offsets start at 0. Use open_dump to return to the original.\n";
+        }
+        Ok(out)
+    }
+
     fn read_bytes(&mut self, args: &Value) -> Res<String> {
         let d = self.data()?;
         let offset = need_usize(args, "offset")?;
@@ -366,12 +440,17 @@ impl Session {
         let limit = opt_usize(args, "limit", 100)?.clamp(1, 2000);
         let from = opt_usize(args, "from_offset", 0)?;
         let words_only = flag(args, "words_only", true);
+        let varied_only = flag(args, "varied_only", true);
         let needle = arg(args, "filter").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
         let digits = self.digits();
         let found = crate::strings::find(d, min);
-        let matching: Vec<&crate::strings::Found> =
+        let passing: Vec<&crate::strings::Found> =
             found.iter().filter(|f| f.offset >= from && (!words_only || crate::strings::looks_like_text(d, f)) && crate::strings::contains(d, f, needle.as_bytes())).collect();
+        let matching: Vec<&crate::strings::Found> = passing.iter().copied().filter(|f| !varied_only || crate::strings::varied(d, f)).collect();
         let mut out = format!("{} strings match; showing {}.\n", matching.len(), matching.len().min(limit));
+        if passing.len() > matching.len() {
+            out += &format!("{} more are runs of a repeated character or pattern and are left out; pass varied_only false to list them.\n", passing.len() - matching.len());
+        }
         for f in matching.iter().take(limit) {
             out += &format!("{:0digits$X}\t{}\n", f.offset, crate::strings::text(d, f, 300));
         }
@@ -523,12 +602,28 @@ impl Session {
             Some(w) => (w.as_usize().filter(|w| (1..=4096).contains(w)).ok_or("\"width\" must be between 1 and 4096.")?, false),
             None => (crate::pixels::guess_width(&d[offset..], format).ok_or("No width stands out for this data in this format. It may not be a plain picture; give a width to draw it anyway.")?, true),
         };
-        let (rgba, drawn) = crate::pixels::render(&d[offset..], width, rows, format);
+        let palette = match (arg(args, "palette_offset"), format.palette_size()) {
+            (None, _) => None,
+            (Some(_), None) => return Err("A palette only applies to the formats index4 and index8.".into()),
+            (Some(at), Some(count)) => {
+                let at = at.as_usize().filter(|&at| at < d.len()).ok_or("\"palette_offset\" must be an address inside the buffer.")?;
+                let stored = match arg(args, "palette_format").and_then(Value::as_str) {
+                    None => Format::Rgb565Le,
+                    Some(key) => Format::COLOURS.into_iter().find(|f| f.key() == key).ok_or_else(|| format!("Unknown palette format \"{key}\". Use one of: {}.", Format::COLOURS.map(|f| f.key()).join(", ")))?,
+                };
+                Some(crate::pixels::palette(&d[at..], stored, count).ok_or(format!("There are not {count} colours in that format between {at:X} and the end of the buffer."))?)
+            }
+        };
+        let (rgba, drawn) = crate::pixels::render_with(&d[offset..], width, rows, format, palette.as_deref());
         if drawn == 0 {
             return Err("There is not enough data there for one row at that width.".into());
         }
         write_new(&path, &crate::codec::png_encode(width as u32, drawn as u32, &rgba), flag(args, "overwrite", false))?;
-        Ok(format!("Saved {width} x {drawn} pixels ({}) from {offset:X} to {}.{}", format.label(), path.display(), if guessed { " The width was guessed." } else { "" }))
+        let colours = match (format.palette_size(), &palette) {
+            (Some(_), None) => " No palette was given, so shades of grey stand in for the colours.",
+            _ => "",
+        };
+        Ok(format!("Saved {width} x {drawn} pixels ({}) from {offset:X} to {}.{}{colours}", format.label(), path.display(), if guessed { " The width was guessed." } else { "" }))
     }
 
     fn list_notes(&mut self) -> Res<String> {
@@ -807,6 +902,8 @@ impl Session {
             "dump_info" => self.dump_info(),
             "firmware_map" => self.firmware_map(args),
             "read_bytes" => self.read_bytes(args),
+            "table_rows" => self.table_rows(args),
+            "transform" => self.transform(args),
             "find_strings" => self.find_strings(args),
             "search_bytes" => self.search_bytes(args),
             "extract_item" => self.extract_item(args),
@@ -851,7 +948,7 @@ impl Session {
                 let asked = params.get("protocolVersion").and_then(Value::as_str).unwrap_or("");
                 let version = VERSIONS.iter().copied().find(|v| *v == asked).unwrap_or(VERSIONS[0]);
                 let instructions = format!(
-                    "Burnish ChipFlash reads memory chips with a CH341A USB programmer and analyses firmware dumps. Start with open_dump (a file) or detect_chip then read_chip (a chip in the programmer); then firmware_map gives the overview, and find_strings, read_bytes, search_bytes, extract_item and compare_dumps dig in. Offsets are hex in results and may be given as hex text such as 0x1000. The firmware map's guesses and the bus tools' hints are estimates. {}",
+                    "Burnish ChipFlash reads memory chips with a CH341A USB programmer and analyses firmware dumps. Start with open_dump (a file) or detect_chip then read_chip (a chip in the programmer); then firmware_map gives the overview, and find_strings, read_bytes, search_bytes, table_rows, extract_item and compare_dumps dig in; transform and render_pixels help with data in a format of the device's own. Offsets are hex in results and may be given as hex text such as 0x1000. The firmware map's guesses and the bus tools' hints are estimates. {}",
                     if self.allow_write { "Writing and erasing chips is allowed in this session; both replace what a chip holds, so do either only when the user asks for it." } else { "This session is read-only: chips cannot be written or erased." }
                 );
                 reply(
@@ -1006,6 +1103,40 @@ mod tests {
         assert!(call(&mut s, "list_notes", "{}").0.contains("000100\t24\tVersion text\tplain ASCII"));
         assert_eq!(crate::notes::load(&file).len(), 1);
         assert!(call(&mut s, "read_bytes", r#"{"offset":99999}"#).1);
+
+        // a range is unscrambled and unpacked, and can become the buffer
+        let (body, failed) = call(&mut s, "transform", r#"{"offset":"0x100","length":8,"steps":["xor 20"]}"#);
+        assert!(!failed && body.contains("|FIRMWARE|"), "{body}");
+        assert!(call(&mut s, "transform", r#"{"offset":0,"steps":["shuffle"]}"#).1);
+        let (strings, _) = call(&mut s, "find_strings", r#"{"min_length":4}"#);
+        assert!(!strings.contains("more are runs"), "{strings}");
+        let mut packed = Vec::new();
+        b"hello, this is run-length text!!".iter().for_each(|&c| packed.extend([1, c]));
+        packed.extend([40, b'A']);
+        std::fs::write(&file, &packed).unwrap();
+        call(&mut s, "open_dump", &format!(r#"{{"path":{}}}"#, path_arg(&file)));
+        let (body, failed) = call(&mut s, "transform", r#"{"offset":0,"steps":["unrle count-value"],"as_buffer":true}"#);
+        assert!(!failed && body.contains("give 72 bytes"), "{body}");
+        let (strings, _) = call(&mut s, "find_strings", "{}");
+        assert!(strings.contains("000000\thello, this is run-length text!!AAAA"), "{strings}");
+        call(&mut s, "open_dump", &format!(r#"{{"path":{}}}"#, path_arg(&file)));
+        std::fs::write(&file, [b"menu text here\0".as_slice(), &[b'U'; 40], &[0], b"more words\0"].concat()).unwrap();
+        call(&mut s, "open_dump", &format!(r#"{{"path":{}}}"#, path_arg(&file)));
+        let (strings, _) = call(&mut s, "find_strings", "{}");
+        assert!(strings.starts_with("2 strings match") && strings.contains("1 more are runs") && !strings.contains("UUUU"), "{strings}");
+        assert!(call(&mut s, "find_strings", r#"{"varied_only":false}"#).0.contains("UUUU"));
+
+        // palette pictures
+        let picture = dir.join("p.png");
+        let mut d = vec![0x00, 0xF8, 0xE0, 0x07];
+        d.resize(32, 0);
+        d.extend([0x01u8; 64]);
+        std::fs::write(&file, &d).unwrap();
+        call(&mut s, "open_dump", &format!(r#"{{"path":{}}}"#, path_arg(&file)));
+        let (body, failed) = call(&mut s, "render_pixels", &format!(r#"{{"offset":32,"width":16,"format":"index4","palette_offset":0,"path":{}}}"#, path_arg(&picture)));
+        assert!(!failed && body.contains("16 x 8 pixels"), "{body}");
+        assert!(call(&mut s, "render_pixels", &format!(r#"{{"offset":32,"width":16,"format":"index8","palette_offset":0,"overwrite":true,"path":{}}}"#, path_arg(&picture))).0.contains("not 256 colours"));
+        assert!(call(&mut s, "table_rows", r#"{"offset":0}"#).0.contains("no offset tables"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

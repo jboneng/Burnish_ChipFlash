@@ -23,6 +23,7 @@ mod pixels;
 mod platform;
 mod sfdp;
 mod sizeprobe;
+mod transform;
 mod strings;
 mod unpack;
 mod vote;

@@ -81,8 +81,24 @@ struct PixelView {
     width: usize,
     format: crate::pixels::Format,
     zoom: usize,
+    /// Where the list of colours for the palette formats starts, in hex, and how each colour is stored.
+    palette_text: String,
+    palette_format: crate::pixels::Format,
     /// The picture on screen, what it was drawn from, and its number of rows.
-    shown: Option<((u64, usize, usize, crate::pixels::Format), egui::TextureHandle, usize)>,
+    shown: Option<(PixelKey, egui::TextureHandle, usize)>,
+}
+
+/// What a picture in the Pixels tab was drawn from: buffer, start, width, format and palette.
+type PixelKey = (u64, usize, usize, crate::pixels::Format, Option<usize>, crate::pixels::Format);
+
+/// The Transform dialog: a range, the steps to apply to it, and the outcome.
+#[derive(Default)]
+struct TransformState {
+    from: String,
+    to: String,
+    steps: String,
+    /// What the result was made from, and the result.
+    result: Option<Result<(String, Vec<u8>), String>>,
 }
 
 /// Most rows drawn at once in the Pixels tab.
@@ -95,7 +111,7 @@ struct StringsState {
     found: Vec<crate::strings::Found>,
     /// Indices into `found` that pass the filter described by `shown_for`.
     shown: Vec<u32>,
-    shown_for: (String, bool),
+    shown_for: (String, bool, bool),
 }
 
 /// Something to do with a region of the firmware map, chosen in the Map tab.
@@ -106,6 +122,7 @@ enum MapAction {
     Replace(usize),
     Checksum(usize),
     Note(usize),
+    Rows(usize),
 }
 
 /// Bytes waiting for the user to choose where to save them.
@@ -267,6 +284,9 @@ struct Dialogs {
     crc: Option<String>,
     checksum: Option<ChecksumState>,
     on_board: bool,
+    transform: Option<TransformState>,
+    /// The offset table whose rows are shown, by its offset.
+    table: Option<usize>,
 }
 
 pub struct ScreenshotPlan {
@@ -295,6 +315,7 @@ pub struct App {
     strings_query: String,
     strings_min: usize,
     strings_words_only: bool,
+    strings_varied_only: bool,
     pixels: PixelView,
     pending_save: Option<PendingSave>,
     compare: Option<CompareState>,
@@ -340,7 +361,8 @@ impl App {
             strings_query: String::new(),
             strings_min: 6,
             strings_words_only: true,
-            pixels: PixelView { start: 0, start_text: "000000".into(), width: 256, format: crate::pixels::Format::Rgb565Le, zoom: 1, shown: None },
+            strings_varied_only: true,
+            pixels: PixelView { start: 0, start_text: "000000".into(), width: 256, format: crate::pixels::Format::Rgb565Le, zoom: 1, palette_text: String::new(), palette_format: crate::pixels::Format::Rgb565Le, shown: None },
             pending_save: None,
             compare: None,
             notes: Vec::new(),
@@ -388,6 +410,18 @@ impl App {
                 let (a, b) = app.notes.first().map(|n| (n.offset, n.offset + n.len)).unwrap_or((0, app.buffer.len().min(4096)));
                 app.open_checksums((a, b.min(app.buffer.len())));
             }
+            Some(t) if t.starts_with("transform") && !app.buffer.is_empty() => {
+                app.open_transform();
+                if let (Some(state), Some((_, steps))) = (&mut app.dialogs.transform, t.split_once('=')) {
+                    state.steps = steps.replace(';', "\n");
+                    app.run_transform();
+                }
+            }
+            Some("table") => {
+                app.tab = Tab::Map;
+                app.fwmap = Some(MapState { fingerprint: buffer_fingerprint(&app.buffer), map: crate::fwmap::analyse(&app.buffer) });
+                app.dialogs.table = app.fwmap.as_ref().and_then(|m| m.map.tables.first()).map(|t| t.offset);
+            }
             Some("memory") => app.tab = Tab::Memory,
             Some("compare") => app.tab = Tab::Compare,
             Some("notes") => app.tab = Tab::Notes,
@@ -399,7 +433,7 @@ impl App {
             Some("wiring") => app.tab = Tab::Wiring,
             _ => {}
         }
-        // `--pixels start:width:format`, with the start in hex
+        // `--pixels start:width:format:palette:palette format`, with the start and the palette's address in hex
         if let Some(spec) = pixels {
             let mut parts = spec.split(':');
             if let Some(start) = parts.next().and_then(|s| usize::from_str_radix(s, 16).ok()) {
@@ -410,6 +444,12 @@ impl App {
             }
             if let Some(format) = parts.next().and_then(|s| crate::pixels::Format::ALL.into_iter().find(|f| f.key() == s)) {
                 app.pixels.format = format;
+            }
+            if let Some(palette) = parts.next() {
+                app.pixels.palette_text = palette.to_string();
+            }
+            if let Some(format) = parts.next().and_then(|s| crate::pixels::Format::COLOURS.into_iter().find(|f| f.key() == s)) {
+                app.pixels.palette_format = format;
             }
         }
         app
@@ -422,7 +462,7 @@ impl App {
 
     /// The Pixels tab: part of the buffer drawn as a picture.
     fn pixel_view(&mut self, ui: &mut egui::Ui) {
-        use crate::pixels::{guess_width, render, Format};
+        use crate::pixels::{guess_width, render_with, Format};
         if self.buffer.is_empty() {
             ui.vertical_centered(|ui| {
                 ui.add_space(ui.available_height() * 0.3);
@@ -457,6 +497,16 @@ impl App {
                     ui.selectable_value(&mut self.pixels.format, f, f.label());
                 }
             });
+            if self.pixels.format.palette_size().is_some() {
+                ui.label("Palette at:");
+                ui.add(egui::TextEdit::singleline(&mut self.pixels.palette_text).font(egui::TextStyle::Monospace).desired_width(70.0))
+                    .on_hover_text("Address of the list of colours, in hex. Left empty, the picture is drawn in shades of grey.");
+                egui::ComboBox::from_id_salt("palette_format").width(250.0).selected_text(self.pixels.palette_format.label()).show_ui(ui, |ui| {
+                    for f in Format::COLOURS {
+                        ui.selectable_value(&mut self.pixels.palette_format, f, f.label());
+                    }
+                });
+            }
             egui::ComboBox::from_id_salt("pixel_zoom").width(50.0).selected_text(format!("{}x", self.pixels.zoom)).show_ui(ui, |ui| {
                 for z in [1usize, 2, 4, 8] {
                     ui.selectable_value(&mut self.pixels.zoom, z, format!("{z}x"));
@@ -478,9 +528,11 @@ impl App {
         }
         let width = self.pixels.width.max(1);
         let row = format.row_bytes(width);
-        let key = (buffer_fingerprint(&self.buffer), start, width, format);
+        let palette_at = format.palette_size().and_then(|_| usize::from_str_radix(self.pixels.palette_text.trim(), 16).ok()).filter(|&at| at < len);
+        let palette = palette_at.and_then(|at| crate::pixels::palette(&self.buffer[at..], self.pixels.palette_format, format.palette_size().unwrap_or(0)));
+        let key: PixelKey = (buffer_fingerprint(&self.buffer), start, width, format, palette_at, self.pixels.palette_format);
         if !self.pixels.shown.as_ref().is_some_and(|s| s.0 == key) {
-            let (rgba, rows) = render(&self.buffer[start..], width, PIXEL_ROWS, format);
+            let (rgba, rows) = render_with(&self.buffer[start..], width, PIXEL_ROWS, format, palette.as_deref());
             let image = egui::ColorImage::from_rgba_unmultiplied([width, rows.max(1)], if rows == 0 { &[0, 0, 0, 255][..] } else { &rgba });
             let texture = ui.ctx().load_texture("pixels", image, egui::TextureOptions::NEAREST);
             self.pixels.shown = Some((key, texture, rows));
@@ -499,7 +551,13 @@ impl App {
                     jump = Some(start.saturating_add_signed(step));
                 }
             }
-            ui.weak(format!("Showing {start:06X} to {:06X}: {width} x {rows} pixels, {row} bytes per row", start + shown_bytes));
+            let colours = match (format.palette_size(), &palette) {
+                (Some(_), Some(_)) => String::new(),
+                (Some(n), None) if !self.pixels.palette_text.trim().is_empty() => format!(", grey: no {n} colours there"),
+                (Some(_), None) => ", grey: no palette".to_string(),
+                _ => String::new(),
+            };
+            ui.weak(format!("Showing {start:06X} to {:06X}: {width} x {rows} pixels, {row} bytes per row{colours}", start + shown_bytes));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button("Save PNG...").on_hover_text("Save the picture as shown, without the zoom.").clicked() {
                     save = true;
@@ -531,7 +589,7 @@ impl App {
             self.tab = Tab::Memory;
         }
         if save {
-            let (rgba, rows) = render(&self.buffer[start..], width, PIXEL_ROWS, format);
+            let (rgba, rows) = render_with(&self.buffer[start..], width, PIXEL_ROWS, format, palette.as_deref());
             if rows > 0 {
                 let png = crate::codec::png_encode(width as u32, rows as u32, &rgba);
                 self.save_bytes(png, format!("pixels_{start:06X}_{width}x{rows}.png"), format!("picture from {start:06X}"));
@@ -1007,6 +1065,7 @@ impl App {
                 }
             });
             ui.checkbox(&mut self.strings_words_only, "Words only").on_hover_text("Hide strings that look like chance bytes: few letters, or no three letters in a row.");
+            ui.checkbox(&mut self.strings_varied_only, "No repeats").on_hover_text("Hide runs of one repeated character or a short repeated pattern, as padding and pictures produce.");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button("Rescan").on_hover_text("Search the buffer again after editing it.").clicked() {
                     rescan = true;
@@ -1027,18 +1086,19 @@ impl App {
         });
         if rescan || self.strings.as_ref().is_some_and(|s| s.min_chars != self.strings_min) {
             let found = crate::strings::find(&self.buffer, self.strings_min);
-            self.strings = Some(StringsState { fingerprint, min_chars: self.strings_min, found, shown: Vec::new(), shown_for: ("\u{0}".into(), false) });
+            self.strings = Some(StringsState { fingerprint, min_chars: self.strings_min, found, shown: Vec::new(), shown_for: ("\u{0}".into(), false, false) });
         }
         let Some(state) = &mut self.strings else { return };
-        let wanted = (self.strings_query.clone(), self.strings_words_only);
+        let wanted = (self.strings_query.clone(), self.strings_words_only, self.strings_varied_only);
         if state.shown_for != wanted {
             let needle = self.strings_query.to_ascii_lowercase();
             let words_only = self.strings_words_only;
+            let varied_only = self.strings_varied_only;
             state.shown = state
                 .found
                 .iter()
                 .enumerate()
-                .filter(|(_, f)| (!words_only || crate::strings::looks_like_text(&self.buffer, f)) && crate::strings::contains(&self.buffer, f, needle.as_bytes()))
+                .filter(|(_, f)| (!words_only || crate::strings::looks_like_text(&self.buffer, f)) && (!varied_only || crate::strings::varied(&self.buffer, f)) && crate::strings::contains(&self.buffer, f, needle.as_bytes()))
                 .map(|(i, _)| i as u32)
                 .collect();
             state.shown_for = wanted;
@@ -1515,6 +1575,10 @@ impl App {
                     ui.close();
                 }
                 ui.separator();
+                if ui.add_enabled(has, egui::Button::new("Transform a range...")).on_hover_text("Undo simple scrambling or packing of a range: XOR with a key, run-length unpacking and the like. The result can be saved or opened; the buffer is not changed.").clicked() {
+                    self.open_transform();
+                    ui.close();
+                }
                 if ui.add_enabled(has, egui::Button::new("Checksums...")).on_hover_text("Work out the checksums of a range, find where one is stored, and update it after an edit.").clicked() {
                     let (a, b) = self.hex.selection();
                     let range = if b > a { (a, b + 1) } else { (0, self.buffer.len()) };
@@ -2169,6 +2233,10 @@ impl App {
                                     action = Some(MapAction::Note(index));
                                     ui.close();
                                 }
+                                if r.kind == crate::layout::TABLE && ui.button("Show its rows").on_hover_text("List where each row of the table points, with the name and size it carries.").clicked() {
+                                    action = Some(MapAction::Rows(index));
+                                    ui.close();
+                                }
                             });
                         });
                         ui.add(egui::Label::new(&r.detail).extend()).on_hover_text(&r.detail);
@@ -2203,6 +2271,7 @@ impl App {
                     self.add_note(region.offset, len, region.kind.to_string());
                 }
             }
+            Some(MapAction::Rows(index)) => self.dialogs.table = self.fwmap.as_ref().and_then(|s| s.map.regions.get(index)).map(|r| r.offset),
             None => {}
         }
     }
@@ -2478,6 +2547,8 @@ impl App {
         }
 
         self.checksum_window(ctx);
+        self.transform_window(ctx);
+        self.table_window(ctx);
 
         if self.dialogs.on_board {
             let mut open = true;
@@ -3079,6 +3150,147 @@ impl App {
         }
         if let Some(hit) = jump {
             self.hex.select(hit.at, hit.at + hit.algo.width() - 1);
+            self.tab = Tab::Memory;
+        }
+    }
+
+    // ------------------------------------------------------------ transform
+
+    fn open_transform(&mut self) {
+        let (a, b) = self.hex.selection();
+        let (a, b) = if b > a { (a, b) } else { (0, self.buffer.len().saturating_sub(1)) };
+        self.dialogs.transform = Some(TransformState { from: format!("{a:06X}"), to: format!("{b:06X}"), ..TransformState::default() });
+    }
+
+    /// Apply the typed steps to the typed range.
+    fn run_transform(&mut self) {
+        let Some(state) = &mut self.dialogs.transform else { return };
+        let parse = |s: &str| usize::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok();
+        state.result = Some(match (parse(&state.from), parse(&state.to)) {
+            (Some(a), Some(b)) if a <= b && b < self.buffer.len() => crate::transform::parse_all(state.steps.lines())
+                .and_then(|steps| crate::transform::apply(&steps, self.buffer[a..=b].to_vec()))
+                .map(|data| (format!("{a:06X}-{b:06X}"), data)),
+            _ => Err("Check the range: both ends are hex addresses inside the buffer, the first no larger than the second.".into()),
+        });
+    }
+
+    fn transform_window(&mut self, ctx: &egui::Context) {
+        let Some(state) = &mut self.dialogs.transform else { return };
+        let mut open = true;
+        let (mut run, mut use_selection, mut save, mut adopt) = (false, false, false, false);
+        egui::Window::new("Transform a range").open(&mut open).collapsible(false).resizable(false).default_width(520.0).show(ctx, |ui| {
+            ui.set_max_width(520.0);
+            ui.horizontal(|ui| {
+                ui.label("From");
+                ui.add(egui::TextEdit::singleline(&mut state.from).font(egui::TextStyle::Monospace).desired_width(72.0));
+                ui.label("to");
+                ui.add(egui::TextEdit::singleline(&mut state.to).font(egui::TextStyle::Monospace).desired_width(72.0));
+                ui.weak("hex, both included");
+                if ui.button("Use the selection").on_hover_text("Take the range selected in the Memory tab.").clicked() {
+                    use_selection = true;
+                }
+            });
+            ui.label("Steps, one per line, applied from the top:");
+            ui.add(egui::TextEdit::multiline(&mut state.steps).font(egui::TextStyle::Monospace).desired_rows(4).desired_width(f32::INFINITY).hint_text("xor 5A\nunrle packbits"));
+            ui.label(RichText::new(format!("Steps: {}.", crate::transform::HELP)).small().weak());
+            if ui.button("Apply").on_hover_text("Work out the result. The buffer is not changed.").clicked() {
+                run = true;
+            }
+            match &state.result {
+                None => {}
+                Some(Err(e)) => {
+                    ui.separator();
+                    ui.label(RichText::new(e).color(WARN));
+                }
+                Some(Ok((range, data))) => {
+                    ui.separator();
+                    ui.label(RichText::new(format!("{range} gives {} bytes. They start:", data.len())).strong());
+                    for (i, row) in data[..data.len().min(128)].chunks(16).enumerate() {
+                        let hex: Vec<String> = row.iter().map(|b| format!("{b:02X}")).collect();
+                        let text: String = row.iter().map(|&b| if (0x20..0x7F).contains(&b) { b as char } else { '.' }).collect();
+                        ui.label(RichText::new(format!("{:06X}  {:<47}  {text}", i * 16, hex.join(" "))).monospace().size(11.5));
+                    }
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(!data.is_empty(), egui::Button::new("Save result...")).clicked() {
+                            save = true;
+                        }
+                        if ui.add_enabled(!data.is_empty(), egui::Button::new("Open result as the buffer")).on_hover_text("Replace the buffer with the result, to look at it in the Map, Strings and Pixels tabs. Save the buffer first if it holds changes you want to keep.").clicked() {
+                            adopt = true;
+                        }
+                    });
+                }
+            }
+        });
+        if use_selection {
+            let (a, b) = self.hex.selection();
+            state.from = format!("{a:06X}");
+            state.to = format!("{b:06X}");
+        }
+        let result = state.result.as_ref().and_then(|r| r.as_ref().ok()).filter(|_| save || adopt).cloned();
+        if !open {
+            self.dialogs.transform = None;
+        }
+        if run {
+            self.run_transform();
+        }
+        match result {
+            Some((range, data)) if save => self.save_bytes(data, format!("transformed_{range}.bin"), format!("the result of transforming {range}")),
+            Some((range, data)) => {
+                self.log(LogKind::Info, format!("The buffer now holds the {} bytes made from {range}. It has no file; open the earlier file again to return to it.", data.len()));
+                self.buffer = data;
+                self.file_name = None;
+                self.notes.clear();
+                self.hex.goto(0);
+                self.edited();
+                self.dialogs.transform = None;
+            }
+            None => {}
+        }
+    }
+
+    // ------------------------------------------------------------ table rows
+
+    /// The rows of one offset table of the firmware map.
+    fn table_window(&mut self, ctx: &egui::Context) {
+        let Some(offset) = self.dialogs.table else { return };
+        let Some((map, table)) = self.fwmap.as_ref().and_then(|s| s.map.tables.iter().find(|t| t.offset == offset).map(|t| (&s.map, t))) else {
+            self.dialogs.table = None;
+            return;
+        };
+        let mut open = true;
+        let mut jump: Option<(usize, usize)> = None;
+        egui::Window::new(format!("Rows of the table at {offset:06X}")).id(egui::Id::unique("table_rows")).open(&mut open).collapsible(false).default_size([640.0, 380.0]).show(ctx, |ui| {
+            let names = match table.names {
+                Some(how) => format!("names {how}"),
+                None => "no names found".to_string(),
+            };
+            ui.label(format!("{} rows of {} bytes, offsets counted from {:06X}; {names}.", table.rows.len(), table.stride, table.base));
+            ui.weak("Names and sizes are worked out from the shape of the rows, so take them as a guess. Click an address to show the entry in Memory.");
+            ui.separator();
+            let mono = |s: String| RichText::new(s).monospace().size(11.5);
+            ui.label(mono(format!("{:>5}  {:<6}  {:<6}  {:>9}  {:<26}  {}", "row", "row at", "points", "size", "name", "what is there")).weak());
+            let height = ui.text_style_height(&egui::TextStyle::Body);
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, height, table.rows.len(), |ui, range| {
+                for (i, row) in table.rows.iter().enumerate().skip(range.start).take(range.len()) {
+                    let there = map.regions.iter().find(|r| r.offset == row.target && r.kind != crate::layout::ENTRY).map_or("", |r| r.kind);
+                    let size = row.size.map(|n| n.to_string()).unwrap_or_else(|| "-".into());
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.label(mono(format!("{i:>5}  {:06X}  ", row.at)));
+                        if ui.link(mono(format!("{:06X}", row.target))).clicked() {
+                            jump = Some((row.target, row.size.unwrap_or(1)));
+                        }
+                        ui.label(mono(format!("  {size:>9}  {:<26}  {there}", row.name.as_deref().unwrap_or("-"))));
+                    });
+                }
+            });
+        });
+        if !open {
+            self.dialogs.table = None;
+        }
+        if let Some((at, len)) = jump.filter(|j| j.0 < self.buffer.len()) {
+            self.hex.select(at, (at + len.max(1) - 1).min(self.buffer.len() - 1));
             self.tab = Tab::Memory;
         }
     }

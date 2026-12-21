@@ -73,6 +73,8 @@ pub struct Map {
     pub block_size: usize,
     pub blocks: Vec<Block>,
     pub regions: Vec<Region>,
+    /// The offset tables among the regions, with their rows read out.
+    pub tables: Vec<crate::layout::TableView>,
 }
 
 impl Map {
@@ -117,9 +119,17 @@ pub fn analyse(data: &[u8]) -> Map {
     let block_size = data.len().div_ceil(TARGET_BLOCKS).max(MIN_BLOCK);
     let blocks = data.chunks(block_size).map(measure).collect();
     let mut regions = scan(data);
-    regions.extend(crate::layout::guesses(data, &regions));
+    let (guessed, tables) = crate::layout::study(data, &regions);
+    // a recognised item that a table lists by name gets that name
+    for (table, row) in tables.iter().flat_map(|t| t.rows.iter().map(move |r| (t, r))) {
+        if let (Some(name), Some(region)) = (&row.name, regions.iter_mut().find(|r| r.offset == row.target)) {
+            let named = format!("named \"{name}\" in the table at {:06X}", table.offset);
+            region.detail = if region.detail.is_empty() { named } else { format!("{}; {named}", region.detail) };
+        }
+    }
+    regions.extend(guessed);
     regions.sort_by_key(|r| r.offset);
-    Map { len: data.len(), block_size, blocks, regions }
+    Map { len: data.len(), block_size, blocks, regions, tables }
 }
 
 fn measure(chunk: &[u8]) -> Block {

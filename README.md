@@ -105,6 +105,9 @@ in grey, so the list covers the whole buffer:
 - **Offset table** is a run of rising numbers that point to places in the
   buffer, which is how most archives list their files. Each piece the table
   points to is listed as a **Table entry** and can be saved on its own.
+  When the rows also carry a name or a size, those are read out: entries and
+  recognised items the table points to are shown with their names, and
+  **More → Show its rows** lists every row of the table.
 
 These entries are worked out from the shape of the data, so treat them as
 a starting point: section edges can be off, and a table is only reported when
@@ -185,6 +188,13 @@ back to check them. This turns an edit-and-test round from minutes into
 seconds. It works for SPI flash chips, and has not yet been tried on a real
 chip: use the normal Write if in doubt.
 
+**Transform a range.** Devices often scramble or pack their own data in
+simple ways. **Buffer → Transform a range** applies steps to a range and
+shows the start of the result: XOR with a key, adding to or rotating each
+byte, swapping byte order, and unpacking run-length data. The result can be
+saved, or opened as the buffer to look at it in the other tabs. The buffer
+itself is not changed.
+
 ## Pixels view
 
 ![The Pixels tab showing a made-up sample picture](docs/pixels.png)
@@ -199,14 +209,18 @@ any part of the buffer as a picture. The screenshot shows a made-up sample.
   shows as slanted or torn stripes. **Guess width** finds the width at which
   each row most resembles the one above it.
 - **Format** is how bytes become pixels: 1 bit, 8 bit grey, 16 bit colour in
-  either byte order, or 24 and 32 bit colour with red or blue first.
+  either byte order, or 24 and 32 bit colour with red or blue first. The two
+  palette formats pick each pixel's colour from a list of 16 or 256 colours:
+  type the address of that list in **Palette at**, or leave it empty to draw
+  in shades of grey.
 - **Earlier** and **Later** page through the buffer; the row and byte buttons
   shift the start to line a picture up.
 - Hover over a pixel for its address; click to go there in the Memory tab.
 - **Save PNG** saves what is shown.
 
-Only plain, unpacked pictures show up this way. Pictures that are packed or
-use a colour table need their format worked out first.
+Only plain, unpacked pictures show up this way. A packed picture has to be
+unpacked first; for simple packing, see **Transform a range** under
+[Changing a dump](#changing-a-dump).
 
 ## Bus console
 
@@ -262,8 +276,9 @@ surrounding format is unknown.
   letter case. The words under it are common starting points.
 - **Shortest** sets the minimum length; lower it to catch short settings,
   raise it to cut clutter.
-- **Words only** hides strings that look like chance bytes. Untick it to see
-  everything.
+- **Words only** hides strings that look like chance bytes, and **No
+  repeats** hides runs of one repeated character or short pattern. Untick
+  them to see everything.
 - Click an offset to select that string in the Memory tab. Right-click a
   string to copy it or its offset.
 - **Save list** writes the strings shown, with their offsets, to a text file.
@@ -302,8 +317,8 @@ Started with `--mcp`, the program opens no window. It becomes a
 [Model Context Protocol](https://modelcontextprotocol.io) server on standard
 input and output, which lets an AI agent open a dump or read a chip and then
 analyse it with the same tools the window has: the firmware map, strings,
-byte search, extraction and unpacking, comparison, checksums, raw pictures
-and notes.
+byte search, table rows, extraction and unpacking, transforms, comparison,
+checksums, raw pictures and notes.
 
 Most agent programs take a setting like this one, with the path of the
 program on your computer:
