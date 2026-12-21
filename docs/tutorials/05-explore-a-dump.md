@@ -141,4 +141,4 @@ The main [README](../../README.md) covers the rest: replacing an item in a
 dump, checksums, undoing simple scrambling with **Buffer → Transform a
 range**, and letting an AI agent use the same tools.
 
-- [All tutorials](README.md)
+- Next: [Use the program with an AI agent](06-use-with-an-ai-agent.md)
