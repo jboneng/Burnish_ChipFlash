@@ -67,3 +67,7 @@ that differ from the buffer, and reads those back to check them. It is much
 faster than a full write when you changed a small part of a large chip. It
 works for SPI flash only and has not been tried on a real chip yet, so use
 the normal **Write** if in doubt.
+
+## Next
+
+- [Use the serial console](03-serial-console.md)

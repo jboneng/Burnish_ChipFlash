@@ -21,7 +21,8 @@ them. The release notes explain how to get past the warning and what each
 system needs. Windows is the only system the program has been run on so far.
 
 New to the program? The [tutorials](docs/tutorials/README.md) walk through
-reading a chip and writing one safely, step by step.
+reading a chip, writing one safely, using the serial and bus consoles, and
+exploring a dump, step by step.
 
 ## What it supports
 
