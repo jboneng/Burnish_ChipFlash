@@ -187,7 +187,7 @@ the item is empty.
 **Put a file at an address.** **Buffer → Put a file at an address** copies a
 file's bytes over the buffer from the address you type. The buffer keeps its
 size, nothing after the file moves, and a file that would run past the end
-is refused.
+is refused. Agents have a `put_file` tool for the same job.
 
 **Checksums.** Firmware often stores a checksum of a section, and rejects the
 section when it no longer matches. **Buffer → Checksums** (or **More → Find

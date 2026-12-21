@@ -45,6 +45,12 @@ const TOOLS: &[Tool] = &[
         schema: r#"{"type":"object","properties":{"path":{"type":"string"},"overwrite":{"type":"boolean"}},"required":["path"]}"#,
     },
     Tool {
+        name: "put_file",
+        writes: false,
+        description: "Copy a file's bytes over the current buffer, starting at an offset. The buffer keeps its size and nothing after the file moves; a file that would run past the end is refused. Only the buffer changes: use save_dump to keep the result. If a checksum covers the bytes, it is not brought up to date.",
+        schema: r#"{"type":"object","properties":{"path":{"type":"string","description":"Path of the file to put in"},"offset":{"type":["integer","string"],"description":"Where its first byte goes"}},"required":["path","offset"]}"#,
+    },
+    Tool {
         name: "dump_info",
         writes: false,
         description: "Summary of the current buffer: where it came from, size, CRC-32, how much is empty, and how the rest divides into text, code or data, and compressed or encrypted data.",
@@ -325,6 +331,22 @@ impl Session {
         }
         self.file = Some(path.clone());
         Ok(format!("Saved {} bytes to {}", self.buffer.len(), path.display()))
+    }
+
+    fn put_file(&mut self, args: &Value) -> Res<String> {
+        self.data()?;
+        let path = PathBuf::from(need_str(args, "path")?);
+        let offset = need_usize(args, "offset")?;
+        let data = crate::fileio::load(&path)?;
+        let changed = crate::codec::place(&mut self.buffer, offset, &data)?;
+        self.map = None;
+        let digits = self.digits();
+        Ok(format!(
+            "Put {} ({} bytes) at {offset:0digits$X}-{:0digits$X}; {changed} bytes changed. Only the buffer changed: save it with save_dump.",
+            path.display(),
+            data.len(),
+            offset + data.len() - 1
+        ))
     }
 
     fn dump_info(&mut self) -> Res<String> {
@@ -1020,6 +1042,7 @@ impl Session {
         match name {
             "open_dump" => self.open_dump(args),
             "save_dump" => self.save_dump(args),
+            "put_file" => self.put_file(args),
             "dump_info" => self.dump_info(),
             "firmware_map" => self.firmware_map(args),
             "read_bytes" => self.read_bytes(args),
@@ -1198,6 +1221,18 @@ mod tests {
         let (body, failed) = call(&mut s, "open_dump", &format!(r#"{{"path":{}}}"#, path_arg(&file)));
         assert!(!failed && body.contains("16384 bytes"), "{body}");
         assert!(call(&mut s, "dump_info", "{}").0.contains("Size: 16384 bytes"));
+
+        // a file put at an offset changes just those bytes, and one that does not fit changes nothing
+        let piece = dir.join("piece.bin");
+        std::fs::write(&piece, [1u8, 2, 3, 0xFF]).unwrap();
+        let (body, failed) = call(&mut s, "put_file", &format!(r#"{{"path":{},"offset":"0x3000"}}"#, path_arg(&piece)));
+        assert!(!failed && body.contains("003000-003003") && body.contains("3 bytes changed"), "{body}");
+        assert_eq!(&s.buffer[0x2FFF..0x3005], &[0xFF, 1, 2, 3, 0xFF, 0xFF]);
+        let (body, failed) = call(&mut s, "put_file", &format!(r#"{{"path":{},"offset":"0x3FFE"}}"#, path_arg(&piece)));
+        assert!(failed && body.contains("does not fit"), "{body}");
+        assert_eq!(s.buffer.len(), 0x4000);
+        std::fs::write(&piece, [0xFFu8; 4]).unwrap();
+        assert!(!call(&mut s, "put_file", &format!(r#"{{"path":{},"offset":"0x3000"}}"#, path_arg(&piece))).1);
         let (map, _) = call(&mut s, "firmware_map", "{}");
         assert!(map.contains("001000\t") && map.contains("can unpack"), "{map}");
         let (strings, _) = call(&mut s, "find_strings", r#"{"filter":"VERSION"}"#);
