@@ -5,6 +5,9 @@
 //! spi 9F read 3                 one chip-select frame: send 9F, read 3 bytes
 //! i2c 50 write 00 10 read 16    write two bytes to device 0x50, then read 16
 //! scan                          look for I2C devices at every address
+//! regs 68                       read all registers of the I2C device at 0x68
+//! size 50                       work out the size of an unmarked I2C memory
+//! hidden                        read an SPI flash chip's IDs and hidden areas
 //! delay 20                      wait 20 ms
 //! # text after a hash is ignored
 //! ```
@@ -29,6 +32,12 @@ pub enum Op {
     /// Address a device, write `write`, then read `read` bytes.
     I2c { addr: u8, write: Vec<u8>, read: usize },
     Scan,
+    /// Read `count` registers of an I2C device, starting at register 0.
+    Regs { addr: u8, count: usize },
+    /// Work out the size of the I2C memory at `addr` by reading it.
+    Size { addr: u8 },
+    /// Read the IDs, parameter table and security registers of an SPI flash chip.
+    Hidden,
     Delay(u64),
 }
 
@@ -64,6 +73,10 @@ pub const HELP: &[&str] = &[
     "spi <bytes> [read N]                 one chip-select frame: send the bytes, then read N more",
     "i2c <addr> [write <bytes>] [read N]  address a device (7-bit address in hex), write, then read",
     "scan                                 look for I2C devices at every address",
+    "regs <addr> [N]                      read the first N registers of an I2C device (256 unless given)",
+    "                                     and list what changed since they were last read",
+    "size [addr]                          work out the size of an unmarked I2C memory by reading it (50 unless given)",
+    "hidden                               read an SPI flash chip's IDs, parameter table and security registers",
     "delay <ms>                           wait before the next command",
     "Bytes are hex: 9F, 0x9F or run together as 9F0000. N is decimal, or hex with 0x.",
     "Text after # is ignored. The up and down arrows recall earlier commands.",
@@ -119,6 +132,13 @@ fn bytes_then_read(tokens: &[&str], max_read: usize) -> Result<(Vec<u8>, usize),
     Ok((bytes, 0))
 }
 
+fn i2c_address(token: &str) -> Result<u8, String> {
+    match parse_bytes(token)?.as_slice() {
+        [a] if *a <= 0x7F => Ok(*a),
+        _ => Err(format!("\"{token}\" is not a 7-bit I2C address (00 to 7F).")),
+    }
+}
+
 /// Parse one line. `Ok(None)` is a blank line or a comment.
 pub fn parse_line(line: &str) -> Result<Option<Command>, String> {
     let text = line.split('#').next().unwrap_or("").trim();
@@ -137,10 +157,7 @@ pub fn parse_line(line: &str) -> Result<Option<Command>, String> {
         }
         "i2c" => {
             let addr = tokens.get(1).ok_or("i2c needs a device address, for example: i2c 50 read 8")?;
-            let addr = match parse_bytes(addr)?.as_slice() {
-                [a] if *a <= 0x7F => *a,
-                _ => return Err(format!("\"{addr}\" is not a 7-bit I2C address (00 to 7F).")),
-            };
+            let addr = i2c_address(addr)?;
             let (write, read) = bytes_then_read(&tokens[2..], I2C_MAX_READ)?;
             if write.len() > I2C_MAX_WRITE {
                 return Err(format!("At most {I2C_MAX_WRITE} bytes can be written in one i2c command."));
@@ -150,13 +167,33 @@ pub fn parse_line(line: &str) -> Result<Option<Command>, String> {
             }
             Op::I2c { addr, write, read }
         }
+        "regs" => {
+            let addr = tokens.get(1).ok_or("regs needs a device address, for example: regs 68")?;
+            let addr = i2c_address(addr)?;
+            let count = match tokens.as_slice() {
+                [_, _] => 256,
+                [_, _, n] => match parse_count(n, "The number of registers", 256)? {
+                    0 => return Err("regs needs at least one register to read.".into()),
+                    n => n,
+                },
+                _ => return Err("regs takes an address and a number of registers, for example: regs 68 32".into()),
+            };
+            Op::Regs { addr, count }
+        }
+        "size" => match tokens.as_slice() {
+            [_] => Op::Size { addr: 0x50 },
+            [_, addr] => Op::Size { addr: i2c_address(addr)? },
+            _ => return Err("size takes only a device address, for example: size 50".into()),
+        },
+        "hidden" if tokens.len() == 1 => Op::Hidden,
+        "hidden" => return Err("hidden takes nothing after it.".into()),
         "scan" if tokens.len() == 1 => Op::Scan,
         "scan" => return Err("scan takes nothing after it.".into()),
         "delay" => match tokens.as_slice() {
             [_, ms] => Op::Delay(parse_count(ms, "A delay", DELAY_MAX_MS as usize)? as u64),
             _ => return Err("delay needs a time in milliseconds, for example: delay 20".into()),
         },
-        other => return Err(format!("\"{other}\" is not a command. Commands are spi, i2c, scan and delay; type help for details.")),
+        other => return Err(format!("\"{other}\" is not a command. Commands are spi, i2c, scan, regs, size, hidden and delay; type help for details.")),
     };
     Ok(Some(Command { text: text.to_string(), op }))
 }
@@ -187,6 +224,22 @@ pub fn hex_lines(bytes: &[u8]) -> Vec<String> {
         return vec![row(bytes)];
     }
     bytes.chunks(16).enumerate().map(|(i, chunk)| format!("{:04X}  {}", i * 16, row(chunk))).collect()
+}
+
+/// What changed between two readings of a device's registers.
+pub fn register_changes(before: &[u8], now: &[u8]) -> Vec<Line> {
+    let changed: Vec<usize> = (0..before.len().min(now.len())).filter(|&i| before[i] != now[i]).collect();
+    if changed.is_empty() {
+        return vec![Line::new(LineKind::Note, "  Nothing changed since these registers were last read.")];
+    }
+    let mut lines = vec![Line::new(LineKind::Note, format!("  {} changed since the last reading (register: before -> now):", if changed.len() == 1 { "1 register".to_string() } else { format!("{} registers", changed.len()) }))];
+    for row in changed.chunks(6).take(24) {
+        lines.push(Line::new(LineKind::Reply, format!("  {}", row.iter().map(|&i| format!("{i:02X}: {:02X} -> {:02X}", before[i], now[i])).collect::<Vec<_>>().join("    "))));
+    }
+    if changed.len() > 6 * 24 {
+        lines.push(Line::new(LineKind::Note, "  ...and more."));
+    }
+    lines
 }
 
 /// The result of an I2C scan as an address grid, sixteen addresses per row.
@@ -305,6 +358,20 @@ mod tests {
         assert!(parse_line("delay").is_err());
         assert!(parse_line("delay 10001").is_err());
         assert!(parse_line("uart 55").unwrap_err().contains("not a command"));
+        assert_eq!(op("regs 68"), Op::Regs { addr: 0x68, count: 256 });
+        assert_eq!(op("regs 0x1D 0x20"), Op::Regs { addr: 0x1D, count: 32 });
+        assert!(parse_line("regs").is_err());
+        assert!(parse_line("regs 68 0").is_err());
+        assert!(parse_line("regs 68 257").is_err());
+        assert_eq!(op("size"), Op::Size { addr: 0x50 });
+        assert_eq!(op("size 57"), Op::Size { addr: 0x57 });
+        assert!(parse_line("size 80").is_err());
+        assert_eq!(op("hidden"), Op::Hidden);
+        assert!(parse_line("hidden 1").is_err());
+        let changes = register_changes(&[1, 2, 3, 4], &[1, 9, 3, 5]);
+        assert!(changes[0].text.contains("2 registers"));
+        assert_eq!(changes[1].text, "  01: 02 -> 09    03: 04 -> 05");
+        assert!(register_changes(&[1, 2], &[1, 2])[0].text.contains("Nothing changed"));
         assert_eq!(parse_line("spi 9F read 3 # id").unwrap().unwrap().text, "spi 9F read 3");
     }
 

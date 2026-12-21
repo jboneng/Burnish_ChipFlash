@@ -32,9 +32,47 @@ enum Tab {
     Map,
     Strings,
     Pixels,
+    Compare,
+    Notes,
     Bus,
+    Notebook,
     Wiring,
 }
+
+/// The dump the buffer is compared with.
+struct CompareState {
+    name: String,
+    data: Vec<u8>,
+    /// The differences, with the buffer fingerprint and length they were worked out for.
+    diff: Option<(u64, usize, crate::compare::Diff)>,
+    selected: Option<usize>,
+    scroll_to: Option<usize>,
+    /// Rows of the side-by-side view, for a number of bytes per row: the rows
+    /// that hold a difference, with one row of context either side.
+    rows: Option<(usize, Vec<usize>)>,
+}
+
+/// The checksum helper: a range, its checksums and where they are stored.
+#[derive(Default)]
+struct ChecksumState {
+    from: String,
+    to: String,
+    /// The range the values and hits below belong to, end exclusive.
+    range: Option<(usize, usize)>,
+    values: Vec<(crate::checksum::Algo, u32)>,
+    hits: Vec<crate::checksum::Hit>,
+}
+
+/// The open board notebook.
+struct NotebookState {
+    book: crate::notebook::Notebook,
+    files: Vec<crate::notebook::Entry>,
+    /// Save every chip read into the notebook's folder.
+    save_reads: bool,
+}
+
+/// Colour that marks bytes differing from the compared dump.
+const DIFF: Color32 = Color32::from_rgb(245, 158, 11);
 
 /// The Pixels tab: which bytes are shown as a picture, and how.
 struct PixelView {
@@ -65,6 +103,9 @@ enum MapAction {
     Jump(usize),
     Save(usize),
     Unpack(usize),
+    Replace(usize),
+    Checksum(usize),
+    Note(usize),
 }
 
 /// Bytes waiting for the user to choose where to save them.
@@ -150,6 +191,7 @@ enum JobKind {
     Verify,
     Status,
     Unprotect,
+    WriteChanged,
     Bus,
 }
 
@@ -164,6 +206,7 @@ impl JobKind {
             JobKind::Verify => "Verify",
             JobKind::Status => "Status register",
             JobKind::Unprotect => "Unprotect",
+            JobKind::WriteChanged => "Write changes",
             JobKind::Bus => "Bus command",
         }
     }
@@ -186,11 +229,18 @@ enum FileAction {
     SaveBytes,
     /// Choose the folder that everything in the firmware map is written to.
     ExtractFolder,
+    /// Choose the dump to compare the buffer with.
+    CompareOpen,
+    /// Choose the file that replaces the map item in `replace_target`.
+    ReplaceRegion,
+    /// Choose the folder of a board notebook.
+    NotebookFolder,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Confirm {
     Write,
+    WriteChanged,
     Erase,
     Unprotect,
 }
@@ -215,6 +265,8 @@ struct Dialogs {
     about: bool,
     driver: bool,
     crc: Option<String>,
+    checksum: Option<ChecksumState>,
+    on_board: bool,
 }
 
 pub struct ScreenshotPlan {
@@ -245,6 +297,13 @@ pub struct App {
     strings_words_only: bool,
     pixels: PixelView,
     pending_save: Option<PendingSave>,
+    compare: Option<CompareState>,
+    notes: Vec<crate::notes::Note>,
+    notebook: Option<NotebookState>,
+    /// The map item a chosen file will replace: offset, room and what it is.
+    replace_target: Option<(usize, usize, String)>,
+    /// The last register dump of each I2C device, to show what changed.
+    registers: std::collections::HashMap<u8, Vec<u8>>,
     search: SearchState,
     dialogs: Dialogs,
     pending_file: Option<(FileAction, Receiver<platform::DialogResult>)>,
@@ -257,7 +316,7 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(screenshot: Option<ScreenshotPlan>, open_file: Option<PathBuf>, tab: Option<String>, pixels: Option<String>) -> App {
+    pub fn new(screenshot: Option<ScreenshotPlan>, open_file: Option<PathBuf>, tab: Option<String>, pixels: Option<String>, compare: Option<PathBuf>) -> App {
         let settings = Settings::load();
         let mut log = Vec::new();
         let (db, note) = load_chip_db(&settings);
@@ -283,6 +342,11 @@ impl App {
             strings_words_only: true,
             pixels: PixelView { start: 0, start_text: "000000".into(), width: 256, format: crate::pixels::Format::Rgb565Le, zoom: 1, shown: None },
             pending_save: None,
+            compare: None,
+            notes: Vec::new(),
+            notebook: None,
+            replace_target: None,
+            registers: std::collections::HashMap::new(),
             search: SearchState::default(),
             dialogs: Dialogs::default(),
             pending_file: None,
@@ -300,10 +364,34 @@ impl App {
                 }
             }
         }
+        if let Some(dir) = app.settings.notebook.clone() {
+            if dir.is_dir() {
+                app.open_notebook(&dir, false);
+            }
+        }
         if let Some(path) = open_file {
             app.open_file(path);
         }
+        // `--compare <file>` opens a second dump next to the first
+        if let Some(path) = compare {
+            match crate::fileio::load(&path) {
+                Ok(data) => {
+                    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                    app.compare = Some(CompareState { name, data, diff: None, selected: None, scroll_to: None, rows: None });
+                    app.tab = Tab::Compare;
+                }
+                Err(e) => app.log(LogKind::Error, e),
+            }
+        }
         match tab.as_deref() {
+            Some("checksums") if !app.buffer.is_empty() => {
+                let (a, b) = app.notes.first().map(|n| (n.offset, n.offset + n.len)).unwrap_or((0, app.buffer.len().min(4096)));
+                app.open_checksums((a, b.min(app.buffer.len())));
+            }
+            Some("memory") => app.tab = Tab::Memory,
+            Some("compare") => app.tab = Tab::Compare,
+            Some("notes") => app.tab = Tab::Notes,
+            Some("notebook") => app.tab = Tab::Notebook,
             Some("map") => app.tab = Tab::Map,
             Some("bus") => app.tab = Tab::Bus,
             Some("strings") => app.tab = Tab::Strings,
@@ -502,6 +590,8 @@ impl App {
             usb_access: UsbAccess::from_code(self.settings.usb_access),
             contact_check: self.settings.contact_check,
             backup_dir: if self.settings.auto_backup { platform::backup_dir() } else { None },
+            read_passes: self.settings.read_passes,
+            slow_spi: self.settings.slow_spi,
         };
         self.log(LogKind::Info, format!("{} started.", kind.label()));
         std::thread::spawn(move || ops::run(job, cx));
@@ -552,14 +642,28 @@ impl App {
         match outcome {
             Outcome::Nothing => {}
             Outcome::Data(d) => {
+                // notes on an unsaved read stay, since the same chip was most likely read again
+                if self.file_name.is_some() {
+                    self.notes.clear();
+                }
                 self.buffer = d;
                 self.file_name = None;
                 self.hex.goto(0);
+                if self.notebook.as_ref().is_some_and(|n| n.save_reads) {
+                    self.save_to_notebook();
+                }
             }
             Outcome::Status(s) => self.dialogs.sreg = Some(s),
-            Outcome::Bus { lines, reply } => {
+            Outcome::Bus { lines, reply, registers } => {
                 self.console.sending = None;
                 self.console.lines.extend(lines);
+                if let Some((addr, now)) = registers {
+                    match self.registers.get(&addr) {
+                        Some(before) => self.console.lines.extend(crate::bus::register_changes(before, &now)),
+                        None => self.console.lines.push(crate::bus::Line::new(crate::bus::LineKind::Note, "  Read them again later to see which registers changed.")),
+                    }
+                    self.registers.insert(addr, now);
+                }
                 if reply.is_some() {
                     self.console.reply = reply;
                 }
@@ -662,6 +766,7 @@ impl App {
                     JobKind::Blank => Job::BlankCheck(chip),
                     JobKind::Verify => Job::Verify { chip, data: self.buffer.clone() },
                     JobKind::Unprotect => Job::Unprotect(chip),
+                    JobKind::WriteChanged => Job::WriteChanged { chip, data: self.buffer.clone() },
                     _ => return,
                 };
                 self.start(kind, job);
@@ -673,12 +778,16 @@ impl App {
         if self.pending_file.is_some() {
             return;
         }
-        if action == FileAction::ExtractFolder {
-            self.pending_file = Some((action, platform::spawn_folder_dialog("Choose where to put the folder of extracted files".into())));
+        if action == FileAction::ExtractFolder || action == FileAction::NotebookFolder {
+            let title = if action == FileAction::ExtractFolder { "Choose where to put the folder of extracted files" } else { "Choose the folder that holds this board's files" };
+            self.pending_file = Some((action, platform::spawn_folder_dialog(title.into())));
             return;
         }
+        let dumps = || vec![("Memory dumps (*.bin;*.hex;*.rom;*.eep)", "*.bin;*.hex;*.rom;*.eep;*.ihx"), ("All files", "*.*")];
         let (save, title, filters, name, ext) = match action {
-            FileAction::ExtractFolder => return,
+            FileAction::ExtractFolder | FileAction::NotebookFolder => return,
+            FileAction::CompareOpen => (false, "Open the dump to compare with", dumps(), String::new(), "bin"),
+            FileAction::ReplaceRegion => (false, "Open the file to put in its place", vec![("All files", "*.*")], String::new(), "bin"),
             FileAction::Open => (
                 false,
                 "Open file",
@@ -727,6 +836,7 @@ impl App {
             Ok(Some(path)) => path,
             Ok(None) => {
                 self.pending_save = None;
+                self.replace_target = None;
                 return;
             }
             Err(e) => {
@@ -741,6 +851,7 @@ impl App {
                     self.log(LogKind::Good, format!("Saved {} bytes to {}", self.buffer.len(), path.display()));
                     self.settings.add_recent(path.clone());
                     self.file_name = Some(path);
+                    self.notes_changed();
                 }
                 Err(e) => self.log(LogKind::Error, e),
             },
@@ -780,6 +891,17 @@ impl App {
                 }
             }
             FileAction::ExtractFolder => self.extract_all(&path),
+            FileAction::NotebookFolder => self.open_notebook(&path, true),
+            FileAction::ReplaceRegion => self.replace_region(&path),
+            FileAction::CompareOpen => match crate::fileio::load(&path) {
+                Ok(data) => {
+                    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                    self.log(LogKind::Info, format!("Comparing the buffer with {} ({} bytes).", path.display(), data.len()));
+                    self.compare = Some(CompareState { name, data, diff: None, selected: None, scroll_to: None, rows: None });
+                    self.tab = Tab::Compare;
+                }
+                Err(e) => self.log(LogKind::Error, e),
+            },
             FileAction::SaveBytes => {
                 if let Some(pending) = self.pending_save.take() {
                     match std::fs::write(&path, &pending.data) {
@@ -1140,6 +1262,7 @@ impl App {
             Some("buffer") => {
                 if let Some(reply) = self.console.reply.clone() {
                     self.log(LogKind::Info, format!("The buffer now holds the {} bytes of the last bus reply.", reply.len()));
+                    self.notes.clear();
                     self.buffer = reply;
                     self.file_name = None;
                     self.hex.goto(0);
@@ -1186,6 +1309,10 @@ impl App {
                 self.buffer = data;
                 self.hex.goto(0);
                 self.settings.add_recent(path.clone());
+                self.notes = crate::notes::load(&path);
+                if !self.notes.is_empty() {
+                    self.log(LogKind::Info, format!("{} notes for this file were loaded.", self.notes.len()));
+                }
                 self.file_name = Some(path);
             }
             Err(e) => self.log(LogKind::Error, e),
@@ -1195,6 +1322,7 @@ impl App {
     fn new_buffer(&mut self) {
         let size = self.chip().map(|c| c.size as usize).unwrap_or(0);
         self.buffer = vec![0xFF; size];
+        self.notes.clear();
         self.file_name = None;
         self.hex.goto(0);
         self.log(LogKind::Info, "New empty buffer.");
@@ -1279,6 +1407,10 @@ impl App {
                         }
                     }
                 });
+                if ui.add_enabled(!self.buffer.is_empty(), egui::Button::new("Compare with file...")).on_hover_text("Open a second dump and see where it differs from the buffer.").clicked() {
+                    self.open_dialog(FileAction::CompareOpen);
+                    ui.close();
+                }
                 ui.separator();
                 if ui.button("Load latest backup").clicked() {
                     self.load_latest_backup();
@@ -1314,6 +1446,7 @@ impl App {
                 for (k, label) in [
                     (JobKind::Read, "Read"),
                     (JobKind::Write, "Write..."),
+                    (JobKind::WriteChanged, "Write changes only..."),
                     (JobKind::Erase, "Erase..."),
                     (JobKind::Blank, "Blank check"),
                     (JobKind::Verify, "Verify"),
@@ -1382,6 +1515,12 @@ impl App {
                     ui.close();
                 }
                 ui.separator();
+                if ui.add_enabled(has, egui::Button::new("Checksums...")).on_hover_text("Work out the checksums of a range, find where one is stored, and update it after an edit.").clicked() {
+                    let (a, b) = self.hex.selection();
+                    let range = if b > a { (a, b + 1) } else { (0, self.buffer.len()) };
+                    self.open_checksums(range);
+                    ui.close();
+                }
                 if ui.add_enabled(has, egui::Button::new("CRC32 checksum")).clicked() {
                     let crc = crate::codec::crc32(&self.buffer);
                     self.dialogs.crc = Some(format!("{crc:08X}"));
@@ -1393,6 +1532,12 @@ impl App {
                 ui.checkbox(&mut self.settings.contact_check, "Check the connection before each operation");
                 ui.checkbox(&mut self.settings.auto_backup, "Back up the chip before writing or erasing");
                 ui.checkbox(&mut self.settings.skip_ff, "Skip empty (FF) pages when writing");
+                ui.menu_button("Read the chip", |ui| {
+                    ui.radio_value(&mut self.settings.read_passes, 1, "Once");
+                    ui.radio_value(&mut self.settings.read_passes, 3, "3 times, keeping the most common value of each byte");
+                    ui.radio_value(&mut self.settings.read_passes, 5, "5 times, keeping the most common value of each byte");
+                });
+                ui.checkbox(&mut self.settings.slow_spi, "Slow SPI clock").on_hover_text("Clock SPI chips by hand instead of at full speed. For long wires and chips read on their board. Far slower: meant for small chips and for checking that a chip answers at all.");
                 ui.menu_button("I2C bus speed", |ui| {
                     for (i, s) in I2cSpeed::ALL.iter().enumerate() {
                         ui.radio_value(&mut self.settings.i2c_speed, i as u8, s.label());
@@ -1417,6 +1562,10 @@ impl App {
                     self.tab = Tab::Wiring;
                     ui.close();
                 }
+                if ui.button("Reading a chip on its board").clicked() {
+                    self.dialogs.on_board = true;
+                    ui.close();
+                }
                 if ui.button("USB access...").clicked() {
                     self.dialogs.driver = true;
                     ui.close();
@@ -1432,6 +1581,7 @@ impl App {
     fn request(&mut self, kind: JobKind) {
         match kind {
             JobKind::Write => self.confirm = Some(Confirm::Write),
+            JobKind::WriteChanged => self.confirm = Some(Confirm::WriteChanged),
             JobKind::Erase => self.confirm = Some(Confirm::Erase),
             JobKind::Unprotect => self.confirm = Some(Confirm::Unprotect),
             k => self.do_action(k),
@@ -1722,9 +1872,12 @@ impl App {
             ui.selectable_value(&mut self.tab, Tab::Map, RichText::new("Map").size(14.0));
             ui.selectable_value(&mut self.tab, Tab::Strings, RichText::new("Strings").size(14.0));
             ui.selectable_value(&mut self.tab, Tab::Pixels, RichText::new("Pixels").size(14.0));
+            ui.selectable_value(&mut self.tab, Tab::Compare, RichText::new("Compare").size(14.0));
+            ui.selectable_value(&mut self.tab, Tab::Notes, RichText::new("Notes").size(14.0));
             if ui.selectable_value(&mut self.tab, Tab::Bus, RichText::new("Bus").size(14.0)).clicked() {
                 self.console.focus = true;
             }
+            ui.selectable_value(&mut self.tab, Tab::Notebook, RichText::new("Notebook").size(14.0));
             ui.selectable_value(&mut self.tab, Tab::Wiring, RichText::new("Wiring").size(14.0));
             if let Some(id) = &self.detected_id {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1773,12 +1926,21 @@ impl App {
                         stripe: if dark { Color32::from_rgba_unmultiplied(255, 255, 255, 5) } else { Color32::from_rgba_unmultiplied(0, 0, 0, 8) },
                     };
                     let per_row = self.settings.bytes_per_row;
-                    self.hex.ui(ui, &mut self.buffer, per_row, &theme);
+                    self.refresh_diff();
+                    let noted: Vec<(std::ops::Range<usize>, Color32)> = self.notes.iter().map(|n| (n.offset..n.offset + n.len, note_color(n.color))).collect();
+                    let diffs = self.compare.as_ref().and_then(|c| c.diff.as_ref()).map(|d| d.2.areas.as_slice()).unwrap_or(&[]);
+                    let marks = crate::hexview::Marks { notes: &noted, diffs, diff_color: diff_color(dark) };
+                    if self.hex.ui(ui, &mut self.buffer, per_row, &theme, &marks) {
+                        self.edited();
+                    }
                 }
             }
             Tab::Map => self.firmware_map(ui),
             Tab::Strings => self.strings_browser(ui),
             Tab::Pixels => self.pixel_view(ui),
+            Tab::Compare => self.compare_view(ui),
+            Tab::Notes => self.notes_view(ui),
+            Tab::Notebook => self.notebook_view(ui),
             Tab::Bus => self.bus_console(ui),
             Tab::Wiring => self.wiring(ui),
         }
@@ -1991,6 +2153,23 @@ impl App {
                                     action = Some(MapAction::Unpack(index));
                                 }
                             }
+                            // the same height as the small buttons beside it
+                            ui.spacing_mut().button_padding.y = 0.0;
+                            ui.spacing_mut().interact_size.y = 0.0;
+                            ui.menu_button("More", |ui| {
+                                if ui.add_enabled(!extent.is_empty(), egui::Button::new("Replace with a file...")).on_hover_text("Put a file's contents in the buffer in place of this item.").clicked() {
+                                    action = Some(MapAction::Replace(index));
+                                    ui.close();
+                                }
+                                if ui.add_enabled(!extent.is_empty(), egui::Button::new("Find its checksum")).on_hover_text("Work out this item's checksums and look for where one is stored.").clicked() {
+                                    action = Some(MapAction::Checksum(index));
+                                    ui.close();
+                                }
+                                if ui.button("Add a note").clicked() {
+                                    action = Some(MapAction::Note(index));
+                                    ui.close();
+                                }
+                            });
                         });
                         ui.add(egui::Label::new(&r.detail).extend()).on_hover_text(&r.detail);
                         ui.end_row();
@@ -2005,6 +2184,25 @@ impl App {
             }
             Some(MapAction::Save(index)) => self.carve_region(index),
             Some(MapAction::Unpack(index)) => self.unpack_region(index),
+            Some(MapAction::Replace(index)) => {
+                if let Some(region) = self.fwmap.as_ref().and_then(|s| s.map.regions.get(index)).cloned() {
+                    let room = region.extent(self.map_next_start(index)).len();
+                    self.replace_target = Some((region.offset, room, region.kind.to_string()));
+                    self.open_dialog(FileAction::ReplaceRegion);
+                }
+            }
+            Some(MapAction::Checksum(index)) => {
+                if let Some(region) = self.fwmap.as_ref().and_then(|s| s.map.regions.get(index)).cloned() {
+                    let extent = region.extent(self.map_next_start(index));
+                    self.open_checksums((extent.start, extent.end));
+                }
+            }
+            Some(MapAction::Note(index)) => {
+                if let Some(region) = self.fwmap.as_ref().and_then(|s| s.map.regions.get(index)).cloned() {
+                    let len = region.extent(self.map_next_start(index)).len().max(1);
+                    self.add_note(region.offset, len, region.kind.to_string());
+                }
+            }
             None => {}
         }
     }
@@ -2065,6 +2263,11 @@ impl App {
             let backup_note = if self.settings.auto_backup { " The chip is read and backed up first." } else { "" };
             let (title, text, go) = match c {
                 Confirm::Write => ("Write chip", format!("Write the buffer to {chip}? The chosen write steps will run (erase, write, verify...).{backup_note}"), "Write"),
+                Confirm::WriteChanged => (
+                    "Write changes only",
+                    format!("Bring {chip} in line with the buffer? The chip is read first, then only the 4 KB sectors that differ are erased and rewritten, and those are checked afterwards.{}", if self.settings.auto_backup { " What was read is kept as a backup." } else { "" }),
+                    "Write changes",
+                ),
                 Confirm::Erase => (
                     "Erase chip",
                     if self.settings.auto_backup {
@@ -2097,6 +2300,7 @@ impl App {
                 self.confirm = None;
                 self.do_action(match c {
                     Confirm::Write => JobKind::Write,
+                    Confirm::WriteChanged => JobKind::WriteChanged,
                     Confirm::Erase => JobKind::Erase,
                     Confirm::Unprotect => JobKind::Unprotect,
                 });
@@ -2199,6 +2403,7 @@ impl App {
                     (Some(v), Some(a), Some(b)) if a <= b && b < self.buffer.len() => {
                         self.buffer[a..=b].iter_mut().for_each(|x| *x = v);
                         self.log(LogKind::Info, format!("Filled 0x{a:X}-0x{b:X} with {v:02X}."));
+                        self.edited();
                         keep = false;
                     }
                     _ => self.log(LogKind::Warn, "Check the fill value and range."),
@@ -2269,6 +2474,35 @@ impl App {
             });
             if !open {
                 self.dialogs.crc = None;
+            }
+        }
+
+        self.checksum_window(ctx);
+
+        if self.dialogs.on_board {
+            let mut open = true;
+            egui::Window::new("Reading a chip on its board").open(&mut open).collapsible(false).resizable(false).default_width(500.0).show(ctx, |ui| {
+                ui.set_max_width(500.0);
+                ui.label("A chip that is still soldered in shares its pins with the rest of the board. When readings change from one try to the next, or the chip does not answer, the board is usually getting in the way.");
+                ui.add_space(4.0);
+                for (title, text) in [
+                    ("Power one side only.", "Either leave the board unpowered and let the programmer power the chip, or power the board and leave the programmer's power pin unconnected, with ground and the signal pins joined. Never feed both supplies at once."),
+                    ("Keep the board's processor quiet.", "Powering the chip often wakes the processor next to it, which then talks over the programmer. Hold the processor in reset, usually by joining its reset pin to ground, while you read."),
+                    ("Watch the supply.", "The programmer cannot power a whole board. If the rest of the board drags the voltage down, the chip gives garbage. Lifting the chip's power pin, or taking the chip off, is the sure fix."),
+                    ("Check the voltage.", "A 1.8 V chip needs a 1.8 V adapter, on the board as much as in the socket."),
+                    ("Keep wires short, then slow down.", "Long clip leads distort the signals. Options > Slow SPI clock helps for small reads; a lower I2C bus speed helps I2C chips."),
+                    ("Read more than once.", "Options > Read the chip > 3 times combines several readings and lists the areas that were not the same each time. A dump with unstable areas is not to be trusted."),
+                    ("Be careful with writes.", "Only write on the board once reads are stable, keep Verify after writing on, and keep the automatic backup."),
+                ] {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(title).strong());
+                        ui.label(text);
+                    });
+                    ui.add_space(2.0);
+                }
+            });
+            if !open {
+                self.dialogs.on_board = false;
             }
         }
 
@@ -2409,6 +2643,664 @@ impl App {
         }
     }
 
+    // ------------------------------------------------------------ compare
+
+    /// The buffer was edited: what was worked out from it is out of date.
+    fn edited(&mut self) {
+        if let Some(c) = &mut self.compare {
+            c.diff = None;
+        }
+    }
+
+    /// Work out the differences again when the buffer is not the one they were made for.
+    fn refresh_diff(&mut self) {
+        let Some(c) = &mut self.compare else { return };
+        let key = (buffer_fingerprint(&self.buffer), self.buffer.len());
+        if !c.diff.as_ref().is_some_and(|d| (d.0, d.1) == key) {
+            c.diff = Some((key.0, key.1, crate::compare::diff(&self.buffer, &c.data)));
+            c.selected = None;
+            c.rows = None;
+        }
+    }
+
+    /// The Compare tab: the buffer next to a second dump, with what differs picked out.
+    fn compare_view(&mut self, ui: &mut egui::Ui) {
+        const KEEP_TIP: &str = "Remember the buffer as it is now. Then read the chip again, or edit, and this tab shows what changed.";
+        let has_buffer = !self.buffer.is_empty();
+        let mut action: Option<&str> = None;
+        let mut to_memory: Option<usize> = None;
+        self.refresh_diff();
+        let dark = self.settings.dark;
+        if let Some(state) = &mut self.compare {
+            let CompareState { name, data, diff, selected, scroll_to, rows: shown_rows } = state;
+            let Some((_, _, diff)) = diff.as_ref() else { return };
+            let buffer = &self.buffer;
+            let digits = if diff.lens.0.max(diff.lens.1) > 1 << 24 { 8 } else { 6 };
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("The buffer compared with {name}")).strong());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("Close").clicked() {
+                        action = Some("close");
+                    }
+                    if ui.add_enabled(has_buffer, egui::Button::new("Keep the buffer as it is now")).on_hover_text(KEEP_TIP).clicked() {
+                        action = Some("keep");
+                    }
+                    if ui.button("Open another...").clicked() {
+                        action = Some("open");
+                    }
+                });
+            });
+            let summary = if diff.bytes == 0 {
+                format!("No differences in the {} bytes both hold.", diff.common)
+            } else {
+                format!(
+                    "{} differ in {}: {} of the {} bytes both hold. Only the rows that differ are shown, with a row either side.",
+                    if diff.bytes == 1 { "1 byte".to_string() } else { format!("{} bytes", diff.bytes) },
+                    if diff.areas.len() == 1 { "1 area".to_string() } else { format!("{} areas", diff.areas.len()) },
+                    match diff.bytes as f64 * 100.0 / diff.common.max(1) as f64 {
+                        p if p < 0.01 => "less than 0.01%".to_string(),
+                        p => format!("{p:.2}%"),
+                    },
+                    diff.common
+                )
+            };
+            ui.label(summary);
+            if diff.lens.0 != diff.lens.1 {
+                ui.label(RichText::new(format!("The buffer holds {} bytes and {name} holds {}; the extra bytes of the longer one have nothing to be compared with.", diff.lens.0, diff.lens.1)).color(WARN));
+            }
+            let mut pick: Option<usize> = None;
+            ui.horizontal(|ui| {
+                let here = selected.map(|i| diff.areas[i].start);
+                let before = match here {
+                    Some(offset) => diff.last_before(offset),
+                    None => None,
+                };
+                let after = match here {
+                    Some(offset) => diff.next_after(offset),
+                    None => (!diff.areas.is_empty()).then_some(0),
+                };
+                if ui.add_enabled(before.is_some(), egui::Button::new("Previous difference").small()).clicked() {
+                    pick = before;
+                }
+                if ui.add_enabled(after.is_some(), egui::Button::new("Next difference").small()).clicked() {
+                    pick = after;
+                }
+                if let Some(i) = *selected {
+                    let a = &diff.areas[i];
+                    ui.weak(format!("Area {} of {}: {:0digits$X}, {} bytes", i + 1, diff.areas.len(), a.start, a.len()));
+                    if ui.add(egui::Button::new("Show in Memory").small()).clicked() {
+                        to_memory = Some(a.start);
+                    }
+                }
+            });
+            ui.separator();
+            egui::Panel::left("compare_areas").resizable(false).exact_size(170.0).show(ui, |ui| {
+                ui.label(RichText::new("Differing areas").small().strong());
+                let row = ui.spacing().interact_size.y;
+                egui::ScrollArea::vertical().id_salt("compare_list").auto_shrink([false, false]).show_rows(ui, row, diff.areas.len(), |ui, rows| {
+                    for i in rows {
+                        let a = &diff.areas[i];
+                        if ui.selectable_label(*selected == Some(i), RichText::new(format!("{:0digits$X}  {:>7}", a.start, a.len())).monospace()).on_hover_text("Offset and length in bytes").clicked() {
+                            pick = Some(i);
+                        }
+                    }
+                });
+            });
+            if let Some(i) = pick {
+                *selected = Some(i);
+                *scroll_to = Some(diff.areas[i].start);
+            }
+
+            let font = egui::FontId::monospace(13.0);
+            let glyph = ui.ctx().fonts_mut(|f| f.glyph_width(&font, '0'));
+            // sixteen bytes a side when they fit, eight when the window is narrow
+            let per_row = if ui.available_width() >= (digits + 2 + 16 * 6 + 4) as f32 * glyph { 16usize } else { 8 };
+            let row_h = 18.0;
+            if !shown_rows.as_ref().is_some_and(|r| r.0 == per_row) {
+                let last_row = diff.common.div_ceil(per_row).saturating_sub(1);
+                let mut list: Vec<usize> = Vec::new();
+                for a in &diff.areas {
+                    let from = (a.start / per_row).saturating_sub(1).max(list.last().map_or(0, |l| l + 1));
+                    list.extend(from..=((a.end - 1) / per_row + 1).min(last_row));
+                }
+                *shown_rows = Some((per_row, list));
+            }
+            let Some((_, list)) = shown_rows.as_ref() else { return };
+            let (normal, weak) = (ui.visuals().text_color(), ui.visuals().weak_text_color());
+            let differing = diff_color(dark);
+            let row_width = (digits + 2 + per_row * 6 + 3) as f32 * glyph;
+            ui.label(RichText::new(format!("{:<w$}{:<side$}   {}", "Offset", "Buffer", name, w = digits + 2, side = per_row * 3)).font(font.clone()).color(weak));
+            let mut area = egui::ScrollArea::both().id_salt("compare_rows").auto_shrink([false, false]);
+            if let Some(offset) = scroll_to.take() {
+                let at = list.partition_point(|&r| r < offset / per_row).saturating_sub(1);
+                area = area.vertical_scroll_offset(at as f32 * (row_h + ui.spacing().item_spacing.y));
+            }
+            area.show_rows(ui, row_h, list.len(), |ui, range| {
+                for index in range {
+                    let row = list[index];
+                    let start = row * per_row;
+                    let format = |color: Color32| egui::TextFormat { font_id: font.clone(), color, ..Default::default() };
+                    let mut job = egui::text::LayoutJob::default();
+                    job.append(&format!("{start:0digits$X}  "), 0.0, format(weak));
+                    for (side, bytes) in [buffer.as_slice(), data.as_slice()].into_iter().enumerate() {
+                        if side == 1 {
+                            job.append(" | ", 0.0, format(weak));
+                        }
+                        for i in start..start + per_row {
+                            match bytes.get(i) {
+                                Some(b) => {
+                                    let differs = i >= diff.common || buffer[i] != data[i];
+                                    job.append(&format!("{b:02X} "), 0.0, format(if differs { differing } else if *b == 0xFF { weak } else { normal }));
+                                }
+                                None => job.append("   ", 0.0, format(weak)),
+                            }
+                        }
+                    }
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_width.max(ui.available_width()), row_h), egui::Sense::click());
+                    let galley = ui.painter().layout_job(job);
+                    ui.painter().galley(egui::pos2(rect.left(), rect.top() + 1.0), galley, normal);
+                    if index > 0 && list[index - 1] + 1 != row {
+                        // a line where rows that do not differ were left out
+                        let y = rect.top() - ui.spacing().item_spacing.y / 2.0;
+                        ui.painter().line_segment([egui::pos2(rect.left(), y), egui::pos2(rect.left() + row_width, y)], Stroke::new(1.0, weak.gamma_multiply(0.5)));
+                    }
+                    if resp.on_hover_text("Click to show this row in Memory").clicked() {
+                        to_memory = Some(start);
+                    }
+                }
+            });
+        } else {
+            ui.vertical_centered(|ui| {
+                ui.add_space(ui.available_height() * 0.25);
+                ui.label(RichText::new("Nothing to compare yet").size(20.0).strong());
+                ui.add_space(4.0);
+                ui.weak("Compare the buffer with a second dump to see what a setting, an update or an edit changed.");
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.add_space((ui.available_width() - 430.0).max(0.0) / 2.0);
+                    if ui.add_enabled(has_buffer, egui::Button::new("Open a dump to compare...")).clicked() {
+                        action = Some("open");
+                    }
+                    if ui.add_enabled(has_buffer, egui::Button::new("Keep the buffer as it is now")).on_hover_text(KEEP_TIP).clicked() {
+                        action = Some("keep");
+                    }
+                });
+            });
+        }
+        match action {
+            Some("open") => self.open_dialog(FileAction::CompareOpen),
+            Some("keep") => {
+                self.compare = Some(CompareState { name: "the copy kept earlier".into(), data: self.buffer.clone(), diff: None, selected: None, scroll_to: None, rows: None });
+                self.log(LogKind::Info, "The buffer as it is now was kept for comparison. Read the chip again or edit, and the Compare tab shows what changed.");
+            }
+            Some("close") => self.compare = None,
+            _ => {}
+        }
+        if let Some(offset) = to_memory {
+            self.hex.goto(offset.min(self.buffer.len().saturating_sub(1)));
+            self.tab = Tab::Memory;
+        }
+    }
+
+    // ------------------------------------------------------------ notes
+
+    fn add_note(&mut self, offset: usize, len: usize, name: String) {
+        let color = self.notes.len() % crate::notes::COLORS.len();
+        self.notes.push(crate::notes::Note { offset, len: len.max(1), name, color, text: String::new() });
+        self.notes.sort_by_key(|n| n.offset);
+        self.notes_changed();
+        self.tab = Tab::Notes;
+    }
+
+    /// Keep the notes file next to the dump in step with the notes.
+    fn notes_changed(&mut self) {
+        if let Some(path) = self.file_name.clone() {
+            if let Err(e) = crate::notes::save(&path, &self.notes) {
+                self.log(LogKind::Error, e);
+            }
+        }
+    }
+
+    /// The Notes tab: named, coloured areas of the buffer with free text.
+    fn notes_view(&mut self, ui: &mut egui::Ui) {
+        if self.buffer.is_empty() {
+            ui.vertical_centered(|ui| {
+                ui.add_space(ui.available_height() * 0.3);
+                ui.label(RichText::new("Nothing to make notes on yet").size(20.0).strong());
+                ui.add_space(4.0);
+                ui.weak("Read a chip or open a file, then name the areas you work out and write down what they are.");
+            });
+            return;
+        }
+        let (a, b) = self.hex.selection();
+        let mut add: Option<(usize, usize)> = None;
+        ui.horizontal(|ui| {
+            if ui.button("Note the selection").on_hover_text(format!("Add a note for {a:06X}-{b:06X}, the bytes selected in the Memory tab.")).clicked() {
+                add = Some((a, b - a + 1));
+            }
+            if ui.button("Bookmark the cursor").on_hover_text(format!("Add a one-byte note at {:06X}.", self.hex.cursor)).clicked() {
+                add = Some((self.hex.cursor, 1));
+            }
+            match self.file_name.as_ref().and_then(|p| p.file_name()) {
+                Some(name) => ui.weak(format!("Saved next to the dump as {}.notes.txt", name.to_string_lossy())),
+                None => ui.weak("Save the buffer to a file and these notes are saved next to it."),
+            };
+        });
+        ui.separator();
+        if self.notes.is_empty() {
+            ui.add_space(6.0);
+            ui.weak("No notes yet. Select bytes in the Memory tab and press Note the selection, or use More > Add a note in the Map tab. Noted areas are shown in their colour in the Memory tab.");
+        }
+        let mut changed = false;
+        let mut delete: Option<usize> = None;
+        let mut jump: Option<(usize, usize)> = None;
+        let digits = if self.buffer.len() > 1 << 24 { 8 } else { 6 };
+        let weak = ui.visuals().weak_text_color();
+        let field_h = ui.spacing().interact_size.y;
+        let note_w = (ui.available_width() - 470.0).max(180.0);
+        let notes = &mut self.notes;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            if notes.is_empty() {
+                return;
+            }
+            egui::Grid::new("notes_grid").num_columns(6).striped(true).spacing([12.0, 5.0]).show(ui, |ui| {
+                for h in ["", "Offset", "Size", "Name", "Note", ""] {
+                    ui.label(RichText::new(h).small().strong().color(weak));
+                }
+                ui.end_row();
+                for (i, n) in notes.iter_mut().enumerate() {
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::click());
+                    ui.painter().rect_filled(rect, 3.0, note_color(n.color));
+                    if resp.on_hover_text(format!("{}. Click for the next colour.", crate::notes::COLORS[n.color.min(crate::notes::COLORS.len() - 1)].0)).clicked() {
+                        n.color = (n.color + 1) % crate::notes::COLORS.len();
+                        changed = true;
+                    }
+                    if ui.link(RichText::new(format!("{:0digits$X}", n.offset)).monospace()).on_hover_text("Show in Memory").clicked() {
+                        jump = Some((n.offset, n.len));
+                    }
+                    ui.label(if n.len == 1 { "bookmark".to_string() } else { chipdb::human_size_approx(n.len as u64) });
+                    changed |= ui.add_sized([170.0, field_h], egui::TextEdit::singleline(&mut n.name).hint_text("name")).changed();
+                    changed |= ui.add_sized([note_w, field_h], egui::TextEdit::singleline(&mut n.text).hint_text("what this is, what you found out")).changed();
+                    if ui.small_button("Delete").clicked() {
+                        delete = Some(i);
+                    }
+                    ui.end_row();
+                }
+            });
+        });
+        if let Some(i) = delete {
+            self.notes.remove(i);
+            changed = true;
+        }
+        if changed {
+            self.notes_changed();
+        }
+        if let Some((offset, len)) = add {
+            self.add_note(offset, len, String::new());
+        }
+        if let Some((offset, len)) = jump {
+            let last = self.buffer.len() - 1;
+            self.hex.select(offset.min(last), (offset + len - 1).min(last));
+            self.tab = Tab::Memory;
+        }
+    }
+
+    // ------------------------------------------------------------ checksums
+
+    /// Open the checksum helper for a range of the buffer, end exclusive.
+    fn open_checksums(&mut self, range: (usize, usize)) {
+        self.dialogs.checksum = Some(ChecksumState { from: format!("{:06X}", range.0), to: format!("{:06X}", range.1.saturating_sub(1)), ..ChecksumState::default() });
+        // large ranges take a moment, so those wait for the button
+        if range.1 - range.0 <= 1 << 20 {
+            self.run_checksums(true);
+        }
+    }
+
+    /// Work out the checksums of the typed range. `search` also looks for
+    /// where they are stored; without it, places found earlier are kept.
+    fn run_checksums(&mut self, search: bool) {
+        let Some(state) = &mut self.dialogs.checksum else { return };
+        let parse = |s: &str| usize::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok();
+        match (parse(&state.from), parse(&state.to)) {
+            (Some(a), Some(b)) if a <= b && b < self.buffer.len() => {
+                let range = a..b + 1;
+                state.values = crate::checksum::Algo::ALL.iter().map(|&algo| (algo, algo.compute(&self.buffer[range.clone()]))).collect();
+                if search || state.range != Some((a, b + 1)) {
+                    state.hits = crate::checksum::find(&self.buffer, range);
+                }
+                state.range = Some((a, b + 1));
+            }
+            _ => {
+                state.range = None;
+                state.values.clear();
+                state.hits.clear();
+                self.log(LogKind::Warn, "Check the range: both ends are hex addresses inside the buffer, the first no larger than the second.");
+            }
+        }
+    }
+
+    fn checksum_window(&mut self, ctx: &egui::Context) {
+        let Some(state) = &mut self.dialogs.checksum else { return };
+        let buffer = &self.buffer;
+        let mut open = true;
+        let mut run: Option<bool> = None;
+        let mut use_selection = false;
+        let mut jump: Option<crate::checksum::Hit> = None;
+        let mut update: Option<crate::checksum::Hit> = None;
+        egui::Window::new("Checksums").open(&mut open).collapsible(false).resizable(false).default_width(480.0).show(ctx, |ui| {
+            ui.set_max_width(480.0);
+            ui.horizontal(|ui| {
+                ui.label("From");
+                ui.add(egui::TextEdit::singleline(&mut state.from).font(egui::TextStyle::Monospace).desired_width(72.0));
+                ui.label("to");
+                ui.add(egui::TextEdit::singleline(&mut state.to).font(egui::TextStyle::Monospace).desired_width(72.0));
+                ui.weak("hex, both included");
+            });
+            ui.horizontal(|ui| {
+                if ui.button("Calculate and search").on_hover_text("Work out the checksums of this range and look for them in the buffer.").clicked() {
+                    run = Some(true);
+                }
+                if ui.button("Use the selection").on_hover_text("Take the range selected in the Memory tab.").clicked() {
+                    use_selection = true;
+                }
+            });
+            let Some((a, b)) = state.range else {
+                ui.weak("Calculate first. Do it before you edit: the stored checksum can only be found while it still matches.");
+                return;
+            };
+            ui.separator();
+            ui.label(RichText::new(format!("Checksums of {a:06X}-{:06X} ({} bytes)", b - 1, b - a)).strong());
+            egui::Grid::new("checksum_values").num_columns(4).spacing([14.0, 3.0]).show(ui, |ui| {
+                for pair in state.values.chunks(2) {
+                    for (algo, value) in pair {
+                        ui.label(algo.label());
+                        ui.label(RichText::new(format!("{value:0w$X}", w = algo.width() * 2)).monospace());
+                    }
+                    ui.end_row();
+                }
+            });
+            ui.separator();
+            if state.hits.is_empty() {
+                ui.label("None of these values is stored in the buffer outside the range.");
+                ui.weak("The checksum may cover a different range, be of a kind not tried here, or sit inside the range itself. Two-byte values are only looked for within 64 bytes of the range, since they turn up by chance elsewhere.");
+                return;
+            }
+            ui.label(RichText::new("Stored in the buffer").strong());
+            egui::ScrollArea::vertical().max_height(170.0).show(ui, |ui| {
+                for hit in &state.hits {
+                    let now = state.values.iter().find(|v| v.0 == hit.algo).map(|v| v.1);
+                    let stored = crate::checksum::stored(buffer, hit);
+                    let w = hit.algo.width() * 2;
+                    ui.horizontal(|ui| {
+                        if ui.link(RichText::new(format!("{:06X}", hit.at)).monospace()).on_hover_text("Show in Memory").clicked() {
+                            jump = Some(*hit);
+                        }
+                        ui.label(format!("{}, {} byte first", hit.algo.label(), if hit.big_endian { "high" } else { "low" }));
+                        match (stored, now) {
+                            (Some(s), Some(n)) if s == n => {
+                                ui.label(RichText::new("matches").color(GOOD));
+                            }
+                            (Some(s), Some(n)) => {
+                                ui.label(RichText::new(format!("holds {s:0w$X}, the range now gives {n:0w$X}")).color(WARN));
+                                if ui.small_button("Update").on_hover_text("Write the new value here, in the buffer.").clicked() {
+                                    update = Some(*hit);
+                                }
+                            }
+                            _ => {}
+                        }
+                    });
+                }
+            });
+            if ui.button("Recalculate").on_hover_text("Work the checksums out again after an edit, keeping the places found.").clicked() {
+                run = Some(false);
+            }
+            ui.weak("After an edit, press Recalculate: a stored value that no longer matches gets an Update button.");
+        });
+        if use_selection {
+            let (a, b) = self.hex.selection();
+            state.from = format!("{a:06X}");
+            state.to = format!("{b:06X}");
+            run = Some(true);
+        }
+        let range = state.range;
+        if !open {
+            self.dialogs.checksum = None;
+            return;
+        }
+        if let (Some(hit), Some((a, b))) = (update, range) {
+            if crate::checksum::update(&mut self.buffer, &hit, a..b) {
+                self.log(LogKind::Good, format!("The {} at {:06X} now matches {a:06X}-{:06X}. The chip is not changed until you write.", hit.algo.label(), hit.at, b - 1));
+                self.edited();
+                run = Some(false);
+            }
+        }
+        if let Some(search) = run {
+            self.run_checksums(search);
+        }
+        if let Some(hit) = jump {
+            self.hex.select(hit.at, hit.at + hit.algo.width() - 1);
+            self.tab = Tab::Memory;
+        }
+    }
+
+    // ------------------------------------------------------------ replace
+
+    /// Put a file's contents in the buffer in place of the map item chosen earlier.
+    fn replace_region(&mut self, path: &std::path::Path) {
+        let Some((offset, room, kind)) = self.replace_target.take() else { return };
+        let data = match crate::fileio::load(path) {
+            Ok(d) if d.is_empty() => {
+                self.log(LogKind::Error, "That file is empty. Nothing was changed.");
+                return;
+            }
+            Ok(d) => d,
+            Err(e) => {
+                self.log(LogKind::Error, e);
+                return;
+            }
+        };
+        let end = offset + data.len();
+        let room = room.min(self.buffer.len().saturating_sub(offset));
+        if end > self.buffer.len() {
+            self.log(LogKind::Error, format!("The file does not fit: placed at {offset:06X} it would run {} bytes past the end of the buffer. Nothing was changed.", end - self.buffer.len()));
+            return;
+        }
+        if data.len() > room {
+            let spill = &self.buffer[offset + room..end];
+            if !(spill.iter().all(|&b| b == 0xFF) || spill.iter().all(|&b| b == 0x00)) {
+                self.log(LogKind::Error, format!("The file is {} bytes, but the {kind} at {offset:06X} has room for {room} and what follows it is not empty. Nothing was changed.", data.len()));
+                return;
+            }
+            self.log(LogKind::Warn, format!("The file is larger than the {kind} it replaces, so it also takes {} bytes of the empty space after it.", data.len() - room));
+        }
+        self.buffer[offset..end].copy_from_slice(&data);
+        let left = room.saturating_sub(data.len());
+        if left > 0 {
+            self.buffer[end..offset + room].fill(0xFF);
+        }
+        let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        self.log(
+            LogKind::Good,
+            format!(
+                "Replaced the {kind} at {offset:06X} with {name} ({} bytes){}. If a checksum covers it, Buffer > Checksums can bring that up to date. The chip is not changed until you write.",
+                data.len(),
+                if left > 0 { format!(", and filled the {left} bytes left over with FF") } else { String::new() }
+            ),
+        );
+        self.fwmap = None;
+        self.edited();
+        self.hex.goto(offset);
+    }
+
+    // ------------------------------------------------------------ notebook
+
+    fn open_notebook(&mut self, dir: &std::path::Path, announce: bool) {
+        match crate::notebook::Notebook::open(dir) {
+            Ok(book) => {
+                if announce {
+                    self.log(LogKind::Good, format!("Board notebook opened: {}", dir.display()));
+                }
+                let files = book.files();
+                self.notebook = Some(NotebookState { book, files, save_reads: true });
+            }
+            Err(e) => self.log(LogKind::Error, e),
+        }
+    }
+
+    /// Save the buffer into the notebook's folder under a dated name.
+    fn save_to_notebook(&mut self) {
+        let Some(state) = &mut self.notebook else { return };
+        let chip = self.chip.map(|i| self.db.chips[i].display_name().to_string()).unwrap_or_default();
+        let saved = state.book.save_dump(&chip, &self.buffer, std::time::SystemTime::now());
+        state.files = state.book.files();
+        match saved {
+            Ok(path) => {
+                self.log(LogKind::Good, format!("Saved the buffer to the notebook as {}", path.display()));
+                self.file_name = Some(path);
+                self.notes_changed();
+            }
+            Err(e) => self.log(LogKind::Error, e),
+        }
+    }
+
+    /// The Notebook tab: one folder per device, with notes, a chip list and its files.
+    fn notebook_view(&mut self, ui: &mut egui::Ui) {
+        let has_buffer = !self.buffer.is_empty();
+        let chip_name = self.chip.map(|i| self.db.chips[i].display_name().to_string());
+        let mut action: Option<&str> = None;
+        let mut open_entry: Option<crate::notebook::Entry> = None;
+        let Some(state) = &mut self.notebook else {
+            let mut choose = false;
+            ui.vertical_centered(|ui| {
+                ui.add_space(ui.available_height() * 0.25);
+                ui.label(RichText::new("No board notebook open").size(20.0).strong());
+                ui.add_space(4.0);
+                ui.weak("A notebook is a folder for one device: its dumps, your notes, the chips on its board, and any photos you put there.");
+                ui.add_space(10.0);
+                if ui.button("Choose a folder...").clicked() {
+                    choose = true;
+                }
+            });
+            if choose {
+                self.open_dialog(FileAction::NotebookFolder);
+            }
+            return;
+        };
+        let mut changed = false;
+        let weak = ui.visuals().weak_text_color();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(state.book.name()).size(18.0).strong());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Close").clicked() {
+                    action = Some("close");
+                }
+                if ui.button("Switch...").on_hover_text("Open the notebook in another folder.").clicked() {
+                    action = Some("switch");
+                }
+                if ui.button("Open folder").clicked() {
+                    action = Some("folder");
+                }
+                ui.add(egui::Label::new(RichText::new(state.book.dir.display().to_string()).small().color(weak)).truncate());
+            });
+        });
+        ui.horizontal(|ui| {
+            if ui.add_enabled(has_buffer, egui::Button::new("Save the buffer here")).on_hover_text("Save the buffer into this folder under a dated name.").clicked() {
+                action = Some("save");
+            }
+            ui.checkbox(&mut state.save_reads, "Save every chip read here").on_hover_text("Each time a chip is read, the dump is also saved into this folder.");
+        });
+        ui.separator();
+        ui.columns(2, |cols| {
+            let ui = &mut cols[0];
+            ui.label(RichText::new("Notes").strong());
+            egui::ScrollArea::vertical().id_salt("notebook_notes").auto_shrink([false, false]).show(ui, |ui| {
+                changed |= ui
+                    .add(egui::TextEdit::multiline(&mut state.book.notes).desired_width(f32::INFINITY).desired_rows(16).hint_text("Pin map, test points, serial settings, what you tried and what happened..."))
+                    .changed();
+            });
+            let ui = &mut cols[1];
+            ui.label(RichText::new("Chips on the board").strong());
+            let field_h = ui.spacing().interact_size.y;
+            let chip_notes_w = (ui.available_width() - 270.0).max(110.0);
+            let mut remove: Option<usize> = None;
+            egui::Grid::new("notebook_chips").num_columns(4).spacing([6.0, 4.0]).show(ui, |ui| {
+                for h in ["Where", "Part", "Notes", ""] {
+                    ui.label(RichText::new(h).small().strong().color(weak));
+                }
+                ui.end_row();
+                for (i, chip) in state.book.chips.iter_mut().enumerate() {
+                    changed |= ui.add_sized([50.0, field_h], egui::TextEdit::singleline(&mut chip.place).hint_text("U4")).changed();
+                    changed |= ui.add_sized([120.0, field_h], egui::TextEdit::singleline(&mut chip.part).hint_text("marking")).changed();
+                    changed |= ui.add_sized([chip_notes_w, field_h], egui::TextEdit::singleline(&mut chip.notes)).changed();
+                    if ui.small_button("Remove").clicked() {
+                        remove = Some(i);
+                    }
+                    ui.end_row();
+                }
+            });
+            if let Some(i) = remove {
+                state.book.chips.remove(i);
+                changed = true;
+            }
+            ui.horizontal(|ui| {
+                if ui.add(egui::Button::new("Add a chip").small()).clicked() {
+                    state.book.chips.push(crate::notebook::ChipRow::default());
+                    changed = true;
+                }
+                if let Some(name) = &chip_name {
+                    if ui.add(egui::Button::new("Add the selected chip").small()).on_hover_text(name).clicked() {
+                        state.book.chips.push(crate::notebook::ChipRow { part: name.clone(), ..Default::default() });
+                        changed = true;
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Files").strong());
+                if ui.small_button("Refresh").clicked() {
+                    action = Some("refresh");
+                }
+            });
+            egui::ScrollArea::vertical().id_salt("notebook_files").auto_shrink([false, false]).show(ui, |ui| {
+                if state.files.is_empty() {
+                    ui.weak("No files yet. Dumps saved here, and photos or documents you copy into the folder, are listed.");
+                }
+                for entry in &state.files {
+                    ui.horizontal(|ui| {
+                        let tip = if entry.kind == crate::notebook::FileKind::Dump { "Open in the buffer" } else { "Open with the system's program for it" };
+                        if ui.link(&entry.name).on_hover_text(tip).clicked() {
+                            open_entry = Some(entry.clone());
+                        }
+                        ui.weak(chipdb::human_size_approx(entry.size));
+                    });
+                }
+            });
+        });
+        let dir = state.book.dir.clone();
+        let mut problem = if changed { state.book.save().err() } else { None };
+        match action {
+            Some("refresh") => state.files = state.book.files(),
+            Some("close") => self.notebook = None,
+            Some("switch") => self.open_dialog(FileAction::NotebookFolder),
+            Some("folder") => problem = platform::open_folder(&dir).err().or(problem),
+            Some("save") => self.save_to_notebook(),
+            _ => {}
+        }
+        if let Some(entry) = open_entry {
+            let path = dir.join(&entry.name);
+            if entry.kind == crate::notebook::FileKind::Dump {
+                self.open_file(path);
+                self.tab = Tab::Memory;
+            } else {
+                problem = platform::open_folder(&path).err().or(problem);
+            }
+        }
+        if let Some(e) = problem {
+            self.log(LogKind::Error, e);
+        }
+    }
+
     fn probe_programmer(&mut self) {
         let due = self.last_probe.map(|t| t.elapsed().as_secs_f32() > 2.0).unwrap_or(true);
         if due && !self.busy() {
@@ -2491,6 +3383,20 @@ impl App {
                 ctx2.request_repaint();
             });
         }
+    }
+}
+
+fn note_color(index: usize) -> Color32 {
+    let [r, g, b] = crate::notes::COLORS[index.min(crate::notes::COLORS.len() - 1)].1;
+    Color32::from_rgb(r, g, b)
+}
+
+/// Colour of bytes that differ from the compared dump, readable on either theme.
+fn diff_color(dark: bool) -> Color32 {
+    if dark {
+        DIFF
+    } else {
+        Color32::from_rgb(190, 100, 0)
     }
 }
 
@@ -2577,6 +3483,7 @@ impl eframe::App for App {
             j.cancel.store(true, Ordering::Relaxed);
         }
         if self.screenshot.is_none() {
+            self.settings.notebook = self.notebook.as_ref().map(|n| n.book.dir.clone());
             self.settings.save();
         }
     }

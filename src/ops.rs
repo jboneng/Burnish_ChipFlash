@@ -33,6 +33,8 @@ pub enum Job {
     ReadStatus,
     WriteStatus(Vec<u8>),
     Unprotect(Chip),
+    /// Bring the chip in line with `data` by rewriting only the sectors that differ.
+    WriteChanged { chip: Chip, data: Vec<u8> },
     /// Raw SPI and I2C commands typed in the bus console.
     Bus(Vec<crate::bus::Command>),
 }
@@ -44,8 +46,9 @@ pub enum Outcome {
     Detected { id: Vec<u8>, i2c: Vec<u8>, sfdp: Option<sfdp::Info> },
     Data(Vec<u8>),
     Status(Vec<u8>),
-    /// Console transcript lines, and the bytes of the last reply.
-    Bus { lines: Vec<crate::bus::Line>, reply: Option<Vec<u8>> },
+    /// Console transcript lines, the bytes of the last reply, and the last
+    /// register dump with the device address it came from.
+    Bus { lines: Vec<crate::bus::Line>, reply: Option<Vec<u8>>, registers: Option<(u8, Vec<u8>)> },
 }
 
 pub enum Msg {
@@ -68,7 +71,14 @@ pub struct Context {
     pub contact_check: bool,
     /// Where to save a copy of the chip before erasing or writing it.
     pub backup_dir: Option<PathBuf>,
+    /// How many times a chip is read before the readings are combined (1 for a plain read).
+    pub read_passes: u8,
+    /// Clock SPI by hand, slowly.
+    pub slow_spi: bool,
 }
+
+/// Advice added when a chip answers unreliably.
+pub const ON_BOARD_ADVICE: &str = "If the chip is still soldered to its board, the board's own processor may be using the same pins: see Help > Reading a chip on its board.";
 
 impl Context {
     fn log(&self, s: impl Into<String>) {
@@ -93,8 +103,12 @@ impl Context {
 pub fn run(job: Job, cx: Context) {
     let started = Instant::now();
     let result = (|| {
-        let dev = Ch341::open(cx.i2c_speed, cx.usb_access)?;
+        let mut dev = Ch341::open(cx.i2c_speed, cx.usb_access)?;
+        dev.slow_spi = cx.slow_spi;
         cx.log(format!("Programmer opened through {}.", dev.access_name()));
+        if cx.slow_spi {
+            cx.log("Slow SPI is on: each bit is clocked by hand, which is far slower than normal.");
+        }
         execute(&dev, job, &cx)
     })();
     if result.is_ok() {
@@ -108,7 +122,7 @@ fn execute(dev: &Ch341, job: Job, cx: &Context) -> Result<Outcome> {
         Job::Detect => detect(dev, cx),
         Job::Read(chip) => {
             contact_check(dev, &chip, cx)?;
-            let data = read_chip(dev, &chip, cx)?;
+            let data = if cx.read_passes > 1 { vote_read(dev, &chip, cx)? } else { read_chip(dev, &chip, cx)? };
             cx.log(format!("Read {} bytes.", data.len()));
             Ok(Outcome::Data(data))
         }
@@ -175,6 +189,13 @@ fn execute(dev: &Ch341, job: Job, cx: &Context) -> Result<Outcome> {
         Job::Unprotect(chip) => {
             contact_check(dev, &chip, cx)?;
             unprotect(dev, &chip, cx)?;
+            Ok(Outcome::Nothing)
+        }
+        Job::WriteChanged { chip, data } => {
+            let mut data = data;
+            data.resize(chip.size as usize, 0xFF);
+            contact_check(dev, &chip, cx)?;
+            write_changed(dev, &chip, &data, cx)?;
             Ok(Outcome::Nothing)
         }
         Job::Bus(commands) => Ok(bus_console(dev, &commands, cx)),
@@ -259,6 +280,7 @@ fn bus_console(dev: &Ch341, commands: &[crate::bus::Command], cx: &Context) -> O
     use crate::bus::{Line, LineKind, Op};
     let mut lines: Vec<Line> = Vec::new();
     let mut reply: Option<Vec<u8>> = None;
+    let mut registers: Option<(u8, Vec<u8>)> = None;
     let mut spi_open = false;
     let result: Result<()> = (|| {
         for (n, command) in commands.iter().enumerate() {
@@ -266,7 +288,7 @@ fn bus_console(dev: &Ch341, commands: &[crate::bus::Command], cx: &Context) -> O
             cx.progress(n as u64, commands.len() as u64, "Bus commands");
             lines.push(Line::new(LineKind::Command, format!("> {}", command.text)));
             // The SPI pins are driven only while SPI commands run.
-            if spi_open && !matches!(command.op, Op::Spi { .. } | Op::Delay(_)) {
+            if spi_open && !matches!(command.op, Op::Spi { .. } | Op::Hidden | Op::Delay(_)) {
                 spi_open = false;
                 dev.spi_end()?;
             }
@@ -309,6 +331,30 @@ fn bus_console(dev: &Ch341, commands: &[crate::bus::Command], cx: &Context) -> O
                     }
                     lines.extend(crate::bus::scan_report(&found).into_iter().map(|l| Line::new(l.kind, format!("  {}", l.text))));
                 }
+                Op::Regs { addr, count } => {
+                    if !dev.i2c_probe(*addr)? {
+                        return Err(format!("No device answered at I2C address 0x{addr:02X}."));
+                    }
+                    let back = dev.i2c_read(*addr, &[0], *count)?;
+                    lines.extend(crate::bus::hex_lines(&back).into_iter().map(|t| Line::new(LineKind::Reply, format!("  {t}"))));
+                    reply = Some(back.clone());
+                    registers = Some((*addr, back));
+                }
+                Op::Size { addr } => {
+                    let report = crate::sizeprobe::probe(*addr, &mut |a| dev.i2c_probe(a), &mut |a, pointer, len| dev.i2c_read(a, pointer, len))?;
+                    lines.extend(report.lines.into_iter().map(|t| Line::new(LineKind::Note, format!("  {t}"))));
+                }
+                Op::Hidden => {
+                    if !spi_open {
+                        dev.spi_begin()?;
+                        spi_open = true;
+                    }
+                    let (found, kept) = hidden_areas(dev)?;
+                    lines.extend(found);
+                    if kept.is_some() {
+                        reply = kept;
+                    }
+                }
                 Op::Delay(ms) => {
                     let until = Instant::now() + Duration::from_millis(*ms);
                     while Instant::now() < until {
@@ -326,7 +372,56 @@ fn bus_console(dev: &Ch341, commands: &[crate::bus::Command], cx: &Context) -> O
     if let Err(e) = result {
         lines.push(Line::new(LineKind::Error, format!("  {e}")));
     }
-    Outcome::Bus { lines, reply }
+    Outcome::Bus { lines, reply, registers }
+}
+
+/// Read what an SPI flash chip holds outside its main memory: IDs, status,
+/// its parameter table and its security registers. Only reads are sent. The
+/// bus must be open. Returns the transcript and the security registers'
+/// bytes when any of them holds data.
+fn hidden_areas(dev: &Ch341) -> Result<(Vec<crate::bus::Line>, Option<Vec<u8>>)> {
+    use crate::bus::{hex_lines, Line, LineKind};
+    let blank = |v: &[u8]| v.iter().all(|&b| b == 0xFF) || v.iter().all(|&b| b == 0x00);
+    let mut lines = Vec::new();
+    let note = |lines: &mut Vec<Line>, t: String| lines.push(Line::new(LineKind::Note, format!("  {t}")));
+    let dump = |lines: &mut Vec<Line>, bytes: &[u8]| lines.extend(hex_lines(bytes).into_iter().map(|t| Line::new(LineKind::Reply, format!("    {t}"))));
+
+    let id = dev.spi_transfer(&[0x9F], 3)?;
+    if blank(&id) {
+        return Err(format!("No SPI flash chip answered the ID command. {ON_BOARD_ADVICE}"));
+    }
+    note(&mut lines, format!("ID: {}", hex(&id)));
+    note(&mut lines, format!("Status registers: {}", read_status_regs(dev)?.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" ")));
+    let unique = dev.spi_transfer(&[0x4B, 0, 0, 0, 0], 8)?;
+    note(&mut lines, if blank(&unique) { "Unique ID: none reported".into() } else { format!("Unique ID: {}", hex(&unique)) });
+
+    let table = dev.spi_transfer(&sfdp::read_command(0), 256)?;
+    if table.starts_with(b"SFDP") {
+        let used = table.iter().rposition(|&b| b != 0xFF).map(|p| (p + 16) / 16 * 16).unwrap_or(16).min(256);
+        note(&mut lines, format!("Parameter table (first {used} bytes):"));
+        dump(&mut lines, &table[..used]);
+    } else {
+        note(&mut lines, "Parameter table: the chip does not have one".into());
+    }
+
+    let mut kept = Vec::new();
+    let mut any = false;
+    for n in 1..=3u8 {
+        let reg = dev.spi_transfer(&[0x48, 0x00, n << 4, 0x00, 0x00], 256)?;
+        if blank(&reg) {
+            note(&mut lines, format!("Security register {n}: empty"));
+        } else {
+            any = true;
+            note(&mut lines, format!("Security register {n}:"));
+            dump(&mut lines, &reg);
+        }
+        kept.extend(reg);
+    }
+    note(&mut lines, "These commands are the common ones; chips from some makers place these areas elsewhere and show them as empty here.".into());
+    if any {
+        note(&mut lines, "The three security registers are kept as the last reply: Reply to buffer puts them in the Memory tab.".into());
+    }
+    Ok((lines, any.then_some(kept)))
 }
 
 // ================================================================ safety checks
@@ -356,17 +451,17 @@ fn contact_check(dev: &Ch341, chip: &Chip, cx: &Context) -> Result<()> {
     if !cx.contact_check || chip.family != Family::SpiNor {
         return Ok(());
     }
-    const ADVICE: &str = "Reseat the clip or socket, check pin 1, and try again.";
+    let advice = format!("Reseat the clip or socket, check pin 1, and try again. {ON_BOARD_ADVICE}");
     dev.spi_begin()?;
     let r: Result<()> = (|| {
         let first = read_spi_id(dev)?;
         for _ in 1..CONTACT_ID_READS {
             if read_spi_id(dev)? != first {
-                return Err(format!("Connection check failed: the chip gave a different ID each time it was asked. {ADVICE}"));
+                return Err(format!("Connection check failed: the chip gave a different ID each time it was asked. {advice}"));
             }
         }
         match (&first, &chip.id) {
-            (None, Some(_)) => return Err(format!("Connection check failed: the chip did not answer. {ADVICE}")),
+            (None, Some(_)) => return Err(format!("Connection check failed: the chip did not answer. {advice}")),
             (None, None) => {}
             (Some(found), Some(expected)) if found.standard && !expected.is_empty() => {
                 let n = expected.len().min(found.bytes.len());
@@ -388,7 +483,7 @@ fn contact_check(dev: &Ch341, chip: &Chip, cx: &Context) -> Result<()> {
             let a = dev.spi_transfer(&cmd, len)?;
             let b = dev.spi_transfer(&cmd, len)?;
             if a != b {
-                return Err(format!("Connection check failed: the same part of the chip read back differently twice. {ADVICE}"));
+                return Err(format!("Connection check failed: the same part of the chip read back differently twice. {advice}"));
             }
         }
         Ok(())
@@ -414,6 +509,139 @@ fn backup(dev: &Ch341, chip: &Chip, cx: &Context) -> Result<()> {
         Ok(crate::backup::Stored::AlreadySaved(path)) => cx.log(format!("The chip's contents are already backed up in {}", path.display())),
         Err(e) => return Err(format!("The backup could not be saved, so the chip was left untouched: {e}")),
     }
+    Ok(())
+}
+
+// ================================================================ vote read
+
+/// Read the chip several times and keep the most common value of each byte.
+fn vote_read(dev: &Ch341, chip: &Chip, cx: &Context) -> Result<Vec<u8>> {
+    let passes = usize::from(cx.read_passes);
+    let mut reads = Vec::with_capacity(passes);
+    for n in 1..=passes {
+        cx.log(format!("Reading, pass {n} of {passes}..."));
+        reads.push(read_chip(dev, chip, cx)?);
+    }
+    let voted = crate::vote::combine(&reads);
+    if voted.disputed == 0 {
+        cx.log(format!("All {passes} readings agree."));
+    } else {
+        let areas = voted.unstable.iter().take(6).map(|a| format!("{:06X}-{:06X}", a.start, a.end - 1)).collect::<Vec<_>>().join(", ");
+        let more = if voted.unstable.len() > 6 { format!(" and {} more", voted.unstable.len() - 6) } else { String::new() };
+        cx.log(format!(
+            "Warning: {} bytes in {} areas were not the same in every reading; the most common value was kept. Unstable: {areas}{more}.",
+            voted.disputed,
+            voted.unstable.len()
+        ));
+        if voted.undecided > 0 {
+            cx.log(format!("Warning: for {} of those bytes no value won, so the first reading's was kept. Do not trust this dump.", voted.undecided));
+        }
+        cx.log(format!("Warning: readings that disagree mean an unreliable connection. {ON_BOARD_ADVICE}"));
+    }
+    Ok(voted.data)
+}
+
+// ================================================================ changed sectors
+
+/// Size of the smallest erasable piece of an SPI flash chip.
+const SECTOR: usize = 4096;
+
+/// What has to happen to one sector to turn `old` into `new`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SectorPlan {
+    Same,
+    /// Only bits going from 1 to 0: can be programmed over what is there.
+    ProgramOnly,
+    EraseAndProgram,
+}
+
+fn sector_plan(old: &[u8], new: &[u8]) -> SectorPlan {
+    if old == new {
+        SectorPlan::Same
+    } else if old.iter().zip(new).all(|(o, n)| o & n == *n) {
+        SectorPlan::ProgramOnly
+    } else {
+        SectorPlan::EraseAndProgram
+    }
+}
+
+/// Bring an SPI flash chip in line with `data`, touching only the 4 KB
+/// sectors that differ, then read those back to check them.
+fn write_changed(dev: &Ch341, chip: &Chip, data: &[u8], cx: &Context) -> Result<()> {
+    let page = match chip.page {
+        PageMode::Bytes(_) if chip.family == Family::SpiNor && chip.dies <= 1 => chip.page_bytes().max(1) as usize,
+        _ => return Err("Writing only the changes works for single SPI flash chips that are written a page at a time. Use Write for this chip.".into()),
+    };
+    cx.log("Reading the chip to see what differs...");
+    let old = read_chip(dev, chip, cx)?;
+    if let Some(dir) = &cx.backup_dir {
+        if old.iter().any(|&b| b != 0xFF) {
+            match crate::backup::store(dir, chip.display_name(), &old, std::time::SystemTime::now()) {
+                Ok(crate::backup::Stored::New(path)) => cx.log(format!("Backup saved to {}", path.display())),
+                Ok(crate::backup::Stored::AlreadySaved(path)) => cx.log(format!("The chip's contents are already backed up in {}", path.display())),
+                Err(e) => return Err(format!("The backup could not be saved, so the chip was left untouched: {e}")),
+            }
+        }
+    }
+    let plans: Vec<(usize, SectorPlan)> = old.chunks(SECTOR).zip(data.chunks(SECTOR)).enumerate().map(|(i, (o, n))| (i * SECTOR, sector_plan(o, n))).filter(|(_, p)| *p != SectorPlan::Same).collect();
+    if plans.is_empty() {
+        cx.log("The chip already matches the buffer. Nothing was written.");
+        return Ok(());
+    }
+    let erases = plans.iter().filter(|(_, p)| *p == SectorPlan::EraseAndProgram).count();
+    cx.log(format!("{} of {} sectors differ ({erases} need erasing first).", plans.len(), old.len().div_ceil(SECTOR)));
+
+    dev.spi_begin()?;
+    let r: Result<()> = (|| {
+        let alen = nor_addr_len(chip.size, dev)?;
+        let command = |op: u8, addr: usize| {
+            let mut cmd = vec![op];
+            cmd.extend(addr_bytes(addr as u64, alen));
+            cmd
+        };
+        for (n, &(start, plan)) in plans.iter().enumerate() {
+            cx.check()?;
+            cx.progress(n as u64, plans.len() as u64, "Writing changes");
+            let end = (start + SECTOR).min(data.len());
+            let erased = plan == SectorPlan::EraseAndProgram;
+            if erased {
+                spi_cmd(dev, &[0x06])?;
+                spi_cmd(dev, &command(0x20, start))?;
+                spi_wait_ready(dev, Duration::from_secs(5), Duration::from_millis(2))?;
+            }
+            for at in (start..end).step_by(page) {
+                let chunk = &data[at..(at + page).min(end)];
+                let unchanged = if erased { chunk.iter().all(|&b| b == 0xFF) } else { chunk == &old[at..at + chunk.len()] };
+                if unchanged {
+                    continue;
+                }
+                spi_cmd(dev, &[0x06])?;
+                let mut cmd = command(0x02, at);
+                cmd.extend_from_slice(chunk);
+                spi_cmd(dev, &cmd)?;
+                spi_wait_ready(dev, Duration::from_millis(200), Duration::ZERO)?;
+            }
+        }
+        cx.log("Checking the rewritten sectors...");
+        for (n, &(start, _)) in plans.iter().enumerate() {
+            cx.check()?;
+            cx.progress(n as u64, plans.len() as u64, "Checking changes");
+            let end = (start + SECTOR).min(data.len());
+            let back = dev.spi_transfer(&command(0x03, start), end - start)?;
+            if let Some(p) = back.iter().zip(&data[start..end]).position(|(a, b)| a != b) {
+                return Err(format!(
+                    "The sector at 0x{start:06X} did not take the new data: byte 0x{:06X} is {:02X}, not {:02X}. The chip may be write-protected, or may not erase in 4 KB sectors; use Write with the erase step instead.",
+                    start + p,
+                    back[p],
+                    data[start + p]
+                ));
+            }
+        }
+        Ok(())
+    })();
+    let _ = dev.spi_end();
+    r?;
+    cx.log(format!("{} sectors rewritten and checked; the rest of the chip was left as it was.", plans.len()));
     Ok(())
 }
 
@@ -1000,6 +1228,14 @@ fn mw_erase(dev: &Ch341, chip: &Chip, cx: &Context) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sectors_are_only_erased_when_bits_must_go_back_to_one() {
+        let old = [0xFFu8, 0xF0, 0x12, 0x00];
+        assert_eq!(sector_plan(&old, &old), SectorPlan::Same);
+        assert_eq!(sector_plan(&old, &[0x7F, 0x80, 0x02, 0x00]), SectorPlan::ProgramOnly);
+        assert_eq!(sector_plan(&old, &[0xFF, 0xF1, 0x12, 0x00]), SectorPlan::EraseAndProgram);
+    }
 
     #[test]
     fn contact_samples_stay_inside_the_chip() {

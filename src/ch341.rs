@@ -121,6 +121,9 @@ const UIO_END: u8 = 0x20;
 const SPI_DIR: u8 = 0x29;
 const SPI_IDLE: u8 = 0x21;
 const SPI_PARK: u8 = 0x01;
+// Pin levels while SPI is clocked by hand: chip selected and clock low, and the clock pin.
+const SLOW_SPI_SELECTED: u8 = 0x16;
+const SLOW_SPI_CLOCK: u8 = 0x08;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum I2cSpeed {
@@ -706,13 +709,16 @@ unsafe impl Sync for libusb::Link {}
 pub struct Ch341 {
     link: Link,
     i2c_speed: I2cSpeed,
+    /// Clock SPI by hand, pin by pin: far slower, for long wires and boards
+    /// where the normal clock gives unreliable answers.
+    pub slow_spi: bool,
 }
 
 impl Ch341 {
     /// Open the first connected adapter the chosen way.
     pub fn open(i2c_speed: I2cSpeed, access: UsbAccess) -> Result<Ch341> {
         let link = Self::connect(access)?;
-        let dev = Ch341 { link, i2c_speed };
+        let dev = Ch341 { link, i2c_speed, slow_spi: false };
         dev.set_stream(0x80 | i2c_speed.bits())?;
         Ok(dev)
     }
@@ -817,6 +823,9 @@ impl Ch341 {
 
     /// Clock bytes through the SPI bus and return what came back.
     fn spi_exchange(&self, data: &[u8]) -> Result<Vec<u8>> {
+        if self.slow_spi {
+            return self.spi_exchange_slow(data);
+        }
         const PER_PACKET: usize = PACKET - 1;
         const PACKETS_PER_CALL: usize = 32;
         let mut result = Vec::with_capacity(data.len());
@@ -832,6 +841,30 @@ impl Ch341 {
                 return Err("SPI transfer returned the wrong amount of data.".into());
             }
             result.extend(back.iter().map(|b| b.reverse_bits()));
+        }
+        Ok(result)
+    }
+
+    /// The same exchange with the clock driven pin by pin. Data changes while
+    /// the clock is low and is sampled while it is high.
+    fn spi_exchange_slow(&self, data: &[u8]) -> Result<Vec<u8>> {
+        let mut result = Vec::with_capacity(data.len());
+        for group in data.chunks(64) {
+            let mut steps = Vec::with_capacity(group.len() * 24 + 1);
+            for &byte in group {
+                for bit in (0..8).rev() {
+                    let level = SLOW_SPI_SELECTED | (((byte >> bit) & 1) << 5);
+                    steps.push(PinStep::Out(level));
+                    steps.push(PinStep::Out(level | SLOW_SPI_CLOCK));
+                    steps.push(PinStep::Sample);
+                }
+            }
+            steps.push(PinStep::Out(SLOW_SPI_SELECTED | 0x20));
+            let back = self.pins_run(&steps)?;
+            if back.len() != group.len() * 8 {
+                return Err("SPI transfer returned the wrong amount of data.".into());
+            }
+            result.extend(back.chunks(8).map(|bits| bits.iter().fold(0u8, |acc, b| (acc << 1) | (b >> 7))));
         }
         Ok(result)
     }

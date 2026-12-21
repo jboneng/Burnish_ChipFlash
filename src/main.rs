@@ -5,19 +5,25 @@ mod backup;
 mod bus;
 mod ch341;
 mod chipdb;
+mod checksum;
 mod codec;
+mod compare;
 mod extract;
 mod fileio;
 mod fwmap;
 mod hexview;
 mod icons;
 mod layout;
+mod notebook;
+mod notes;
 mod ops;
 mod pixels;
 mod platform;
 mod sfdp;
+mod sizeprobe;
 mod strings;
 mod unpack;
+mod vote;
 
 use eframe::egui;
 use std::path::PathBuf;
@@ -32,6 +38,7 @@ fn main() -> eframe::Result<()> {
     let mut tab: Option<String> = None;
     let mut extract_to: Option<PathBuf> = None;
     let mut pixels: Option<String> = None;
+    let mut compare: Option<PathBuf> = None;
     let mut i = 1;
     while i < args.len() {
         if args[i] == "--tab" {
@@ -39,6 +46,9 @@ fn main() -> eframe::Result<()> {
             i += 1;
         } else if args[i] == "--pixels" {
             pixels = args.get(i + 1).cloned();
+            i += 1;
+        } else if args[i] == "--compare" {
+            compare = args.get(i + 1).map(PathBuf::from);
             i += 1;
         } else if args[i] == "--extract" {
             extract_to = args.get(i + 1).map(PathBuf::from);
@@ -87,5 +97,5 @@ fn main() -> eframe::Result<()> {
         }
     }
     let options = eframe::NativeOptions { viewport, renderer: eframe::Renderer::Glow, ..Default::default() };
-    eframe::run_native("Burnish ChipFlash", options, Box::new(move |_cc| Ok(Box::new(app::App::new(screenshot, open_file, tab, pixels)))))
+    eframe::run_native("Burnish ChipFlash", options, Box::new(move |_cc| Ok(Box::new(app::App::new(screenshot, open_file, tab, pixels, compare)))))
 }

@@ -12,6 +12,15 @@ pub struct HexView {
     pub focused: bool,
 }
 
+/// Bytes to pick out in the editor.
+pub struct Marks<'a> {
+    /// Noted areas with their colours. Few, in any order.
+    pub notes: &'a [(std::ops::Range<usize>, Color32)],
+    /// Areas that differ from the dump being compared: in order, not overlapping.
+    pub diffs: &'a [std::ops::Range<usize>],
+    pub diff_color: Color32,
+}
+
 pub struct Theme {
     pub accent: Color32,
     pub text: Color32,
@@ -44,7 +53,7 @@ impl HexView {
     }
 
     /// Draw the editor. Returns true when the data changed.
-    pub fn ui(&mut self, ui: &mut egui::Ui, data: &mut [u8], per_row: usize, theme: &Theme) -> bool {
+    pub fn ui(&mut self, ui: &mut egui::Ui, data: &mut [u8], per_row: usize, theme: &Theme, marks: &Marks) -> bool {
         let mut changed = false;
         if data.is_empty() {
             return false;
@@ -159,6 +168,10 @@ impl HexView {
                 }
                 let y = rect.center().y;
                 let start = row * per_row;
+                let row_end = start + per_row;
+                let row_notes: Vec<&(std::ops::Range<usize>, Color32)> = marks.notes.iter().filter(|(r, _)| r.start < row_end && r.end > start).collect();
+                let first_diff = marks.diffs.partition_point(|r| r.end <= start);
+                let row_diffs = &marks.diffs[first_diff..first_diff + marks.diffs[first_diff..].partition_point(|r| r.start < row_end)];
                 painter.text(Pos2::new(rect.left() + cw * 0.5, y), Align2::LEFT_CENTER, format!("{:0width$X}", start, width = addr_digits), font.clone(), theme.addr);
                 for c in 0..per_row {
                     let i = start + c;
@@ -170,6 +183,15 @@ impl HexView {
                     let cell = Rect::from_min_size(Pos2::new(x - cw * 0.35, rect.top() + 1.0), Vec2::new(cw * 2.7, row_h - 2.0));
                     let ax = rect.left() + ascii_x + c as f32 * cw;
                     let acell = Rect::from_min_size(Pos2::new(ax, rect.top() + 1.0), Vec2::new(cw, row_h - 2.0));
+                    if let Some((_, color)) = row_notes.iter().find(|(r, _)| r.contains(&i)) {
+                        painter.rect_filled(cell, 0.0, color.gamma_multiply(0.30));
+                        painter.rect_filled(acell, 0.0, color.gamma_multiply(0.30));
+                    }
+                    if row_diffs.iter().any(|r| r.contains(&i)) {
+                        let under = |r: Rect| Rect::from_min_max(Pos2::new(r.left(), r.bottom() - 2.0), r.max);
+                        painter.rect_filled(under(cell), 0.0, marks.diff_color);
+                        painter.rect_filled(under(acell), 0.0, marks.diff_color);
+                    }
                     if i >= sel_a && i <= sel_b && self.anchor.is_some() {
                         painter.rect_filled(cell, 3.0, theme.accent.gamma_multiply(0.25));
                         painter.rect_filled(acell, 2.0, theme.accent.gamma_multiply(0.25));

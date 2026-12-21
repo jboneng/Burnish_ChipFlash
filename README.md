@@ -50,8 +50,15 @@ microcontrollers) are shown in search results but marked "not yet supported".
 - Pixels view: show any part of a dump as a picture, to find images stored
   without a file format
 - Strings browser: lists the readable text in a dump, with a filter
+- Compare: two dumps side by side, with what differs picked out
+- Notes: name and colour areas of a dump and write down what they are
+- Changing a dump: replace an item with a file, bring a stored checksum up to
+  date, and write only the sectors that changed back to the chip
 - Bus console: send raw SPI and I2C commands, scan the I2C bus for devices,
-  and save command sequences as scripts
+  dump a device's registers, and save command sequences as scripts
+- Help for chips still on their board: combine several readings, slow the
+  SPI clock, and advice when the board gets in the way
+- Board notebook: one folder per device for its dumps, notes and chip list
 - Hex editor with find, fill and go-to
 - Opens binary and Intel HEX files; saves either format
 - Status register view and write for SPI flash
@@ -126,6 +133,56 @@ burnish-chipflash dump.bin --extract output-folder
 
 `--tab strings`, `--tab pixels` and `--tab bus` work the same way.
 
+## Comparing dumps
+
+![The Compare tab showing two made-up sample images side by side](docs/compare.png)
+
+The **Compare** tab puts the buffer next to a second dump, to show what a
+setting, an update or an edit changed. The screenshot shows made-up samples.
+
+- **File → Compare with file** opens the second dump.
+- **Keep the buffer as it is now** remembers the buffer instead. Read the
+  chip again, or edit, and the tab shows what changed since.
+- The list on the left holds the areas that differ; the rows on the right
+  show both sides, with the differing bytes coloured. Rows that are the same
+  on both sides are left out.
+- Differing bytes are also underlined in the Memory tab.
+
+From the command line: `burnish-chipflash before.bin --compare after.bin`.
+
+## Notes
+
+The **Notes** tab keeps what you work out about a dump. **Note the
+selection** names the bytes selected in the Memory tab, **Bookmark the
+cursor** marks a single place, and **More → Add a note** in the Map tab notes
+a listed item. Each note has a colour, a name and free text, and its bytes are
+shown in that colour in the Memory tab.
+
+Notes are saved next to the dump, as `dump.bin.notes.txt`, and loaded again
+when the dump is opened. A buffer that has not been saved yet keeps its notes
+until it is saved.
+
+## Changing a dump
+
+**Replace an item.** In the Map tab, **More → Replace with a file** puts a
+file's contents in place of a listed item. A shorter file leaves the rest of
+the item filled with `FF`. A longer one is accepted only when the space after
+the item is empty.
+
+**Checksums.** Firmware often stores a checksum of a section, and rejects the
+section when it no longer matches. **Buffer → Checksums** (or **More → Find
+its checksum** in the Map tab) works out the common checksums of a range and
+looks for where one of them is stored. Do this before editing. After the
+edit, press **Recalculate**, and **Update** writes the new value in the same
+place. A checksum of a kind the program does not try, or one stored inside
+the range it covers, is not found.
+
+**Write changes only.** **Chip → Write changes only** reads the chip,
+rewrites just the 4 KB sectors that differ from the buffer, and reads those
+back to check them. This turns an edit-and-test round from minutes into
+seconds. It works for SPI flash chips, and has not yet been tried on a real
+chip: use the normal Write if in doubt.
+
 ## Pixels view
 
 ![The Pixels tab showing a made-up sample picture](docs/pixels.png)
@@ -160,6 +217,9 @@ chips. Type a command and press Enter:
 | `i2c 50 write 00 10 read 16` | Write `00 10` to the device at address 0x50, then read 16 bytes |
 | `i2c 68` | Check whether a device answers at 0x68 |
 | `scan` | Try every I2C address from 0x08 to 0x77 and show which ones answer |
+| `regs 68` | Read the registers of the I2C device at 0x68, and list what changed since they were last read |
+| `size 50` | Work out the size of an unmarked I2C memory by reading it |
+| `hidden` | Read an SPI flash chip's IDs, parameter table and security registers |
 | `delay 20` | Wait 20 ms (useful in scripts) |
 | `help` | Show the command summary |
 
@@ -169,6 +229,13 @@ Bytes are hex (`9F`, `0x9F`, or run together as `9F0000`). I2C addresses are
 - **I2C scan** shows the answering addresses in a grid and suggests what kind
   of part is commonly found at each one. These are guesses: many parts share
   addresses.
+- **Registers:** `regs` reads from register 0 on. Run it again after changing
+  something on the device to see which registers moved. Reading some
+  registers clears them, as with interrupt flags.
+- **Size:** `size` finds where the contents of a memory start to repeat. It
+  only reads, so a blank memory cannot be sized.
+- **Hidden areas:** `hidden` uses the commands most makers share. Chips that
+  keep these areas elsewhere show them as empty.
 - **History:** the up and down arrows recall earlier commands.
 - **Scripts:** *Save as script* writes the commands run so far to a text
   file, one per line; *Run script* runs such a file and stops at the first
@@ -198,6 +265,34 @@ surrounding format is unknown.
 - Click an offset to select that string in the Memory tab. Right-click a
   string to copy it or its offset.
 - **Save list** writes the strings shown, with their offsets, to a text file.
+
+## Chips still on their board
+
+A chip that is soldered in shares its pins with the rest of the board, which
+makes readings unreliable. **Help → Reading a chip on its board** lists what
+to try. Two options help:
+
+- **Options → Read the chip → 3 times** (or 5) reads the chip several times
+  and keeps the most common value of each byte. The log lists the areas that
+  were not the same every time; a dump with such areas is not to be trusted.
+- **Options → Slow SPI clock** clocks SPI chips by hand instead of at full
+  speed, for long wires. It is far slower, so it suits small chips and
+  checking that a chip answers at all. It has not yet been tried on a real
+  chip.
+
+## Board notebook
+
+The **Notebook** tab keeps one folder per device. Choose a folder and it
+holds:
+
+- free-form notes (`notes.md`): pin map, test points, what you tried;
+- a list of the chips on the board (`chips.tsv`);
+- the dumps you save there, under dated names, and any photos or documents
+  you copy in. Click a dump to open it; other files open in their own program.
+
+While a notebook is open, every chip read is also saved into it. Untick
+**Save every chip read here** to stop that. The notebook that was open is
+opened again the next time the program starts.
 
 ## Safety features
 

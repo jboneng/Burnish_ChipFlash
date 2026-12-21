@@ -348,6 +348,12 @@ pub struct Settings {
     pub contact_check: bool,
     /// Save a copy of the chip before erasing or writing it.
     pub auto_backup: bool,
+    /// How many times a chip is read before the readings are combined: 1, 3 or 5.
+    pub read_passes: u8,
+    /// Clock SPI by hand, slowly, for long wires.
+    pub slow_spi: bool,
+    /// The board notebook folder that was last open.
+    pub notebook: Option<PathBuf>,
 }
 
 impl Default for Settings {
@@ -369,6 +375,9 @@ impl Default for Settings {
             write_verify: true,
             contact_check: true,
             auto_backup: true,
+            read_passes: 1,
+            slow_spi: false,
+            notebook: None,
         }
     }
 }
@@ -433,6 +442,13 @@ impl Settings {
                 "write_verify" => s.write_verify = b,
                 "contact_check" => s.contact_check = b,
                 "auto_backup" => s.auto_backup = b,
+                "read_passes" => s.read_passes = match v.trim() {
+                    "3" => 3,
+                    "5" => 5,
+                    _ => 1,
+                },
+                "slow_spi" => s.slow_spi = b,
+                "notebook" if !v.is_empty() => s.notebook = Some(PathBuf::from(v)),
                 _ => {}
             }
         }
@@ -454,6 +470,10 @@ impl Settings {
 ", self.usb_access);
         t += &format!("write_unprotect={}\nwrite_erase={}\nwrite_blank={}\nwrite_verify={}\n", f(self.write_unprotect), f(self.write_erase), f(self.write_blank), f(self.write_verify));
         t += &format!("contact_check={}\nauto_backup={}\n", f(self.contact_check), f(self.auto_backup));
+        t += &format!("read_passes={}\nslow_spi={}\n", self.read_passes, f(self.slow_spi));
+        if let Some(p) = &self.notebook {
+            t += &format!("notebook={}\n", p.display());
+        }
         if self.keep_history {
             for r in &self.recent {
                 t += &format!("recent={}\n", r.display());
