@@ -75,9 +75,17 @@ pub struct Map {
     pub regions: Vec<Region>,
     /// The offset tables among the regions, with their rows read out.
     pub tables: Vec<crate::layout::TableView>,
+    /// How the firmware says the chip is divided, the most telling list first.
+    pub partitions: Vec<crate::partitions::Table>,
 }
 
 impl Map {
+    /// The partition of the first list that `offset` lies in.
+    pub fn partition_at(&self, offset: usize) -> Option<&crate::partitions::Partition> {
+        let offset = offset as u64;
+        self.partitions.first()?.parts.iter().find(|p| p.offset <= offset && p.len.is_none_or(|n| offset - p.offset < n))
+    }
+
     pub fn class_of(&self, block: &Block) -> Class {
         // A short block cannot reach 8 bits per byte even when random, so the bar is lower.
         let dense = if self.block_size >= 2048 {
@@ -115,6 +123,10 @@ const TARGET_BLOCKS: usize = 1024;
 /// Smallest slice that still gives a meaningful entropy figure.
 const MIN_BLOCK: usize = 256;
 
+/// How many packed items are unpacked to look for the chip's layout, and how large each may get.
+const MAX_UNPACKED_FOR_LAYOUT: usize = 6;
+const MAX_UNPACK_FOR_LAYOUT: usize = 64 << 20;
+
 pub fn analyse(data: &[u8]) -> Map {
     let block_size = data.len().div_ceil(TARGET_BLOCKS).max(MIN_BLOCK);
     let blocks = data.chunks(block_size).map(measure).collect();
@@ -127,9 +139,20 @@ pub fn analyse(data: &[u8]) -> Map {
             region.detail = if region.detail.is_empty() { named } else { format!("{}; {named}", region.detail) };
         }
     }
+    // The firmware's own account of the chip's layout: in the buffer, and in
+    // the first few packed items, since a kernel often carries its device tree
+    // inside its packed image.
+    let mut partitions = crate::partitions::find(data);
+    let packed = regions.iter().filter(|r| matches!(r.kind, "U-Boot image" | "LZMA compressed data" | "gzip compressed data" | "XZ compressed data"));
+    for (r, (packing, at)) in packed.filter_map(|r| r.unpack.map(|u| (r, u))).take(MAX_UNPACKED_FOR_LAYOUT) {
+        if let Ok(out) = crate::unpack::unpack_limited(packing, &data[at.min(data.len())..], MAX_UNPACK_FOR_LAYOUT) {
+            let digits = if data.len() > 1 << 24 { 8 } else { 6 };
+            partitions.extend(crate::partitions::find_in_unpacked(&out.data, &format!("the {} at {:0digits$X}", r.kind, r.offset)));
+        }
+    }
     regions.extend(guessed);
     regions.sort_by_key(|r| r.offset);
-    Map { len: data.len(), block_size, blocks, regions, tables }
+    Map { len: data.len(), block_size, blocks, regions, tables, partitions: crate::partitions::arrange(partitions, data.len()) }
 }
 
 fn measure(chunk: &[u8]) -> Block {
@@ -301,7 +324,8 @@ pub fn scan(d: &[u8]) -> Vec<Region> {
             b'U' if rest.starts_with(b"U-Boot ") && d.get(i + 7).is_some_and(u8::is_ascii_digit) => sc.add_banner(i, "U-Boot boot loader", text_at(d, i, 60)),
             b'L' if rest.starts_with(b"Linux version ") && d.get(i + 14).is_some_and(u8::is_ascii_digit) => sc.add_banner(i, "Linux kernel", text_at(d, i, 60)),
             0x1F if rest.starts_with(&[0x1F, 0x8B, 0x08]) => gzip(&mut sc, i),
-            0x5D if rest.starts_with(&[0x5D, 0x00, 0x00]) => lzma(&mut sc, i),
+            // the two property bytes in common use: the default, and the one OpenWrt builds its kernels with
+            0x5D | 0x6D if rest[1..].starts_with(&[0x00, 0x00]) => lzma(&mut sc, i),
             0xFD if rest.starts_with(&[0xFD, b'7', b'z', b'X', b'Z', 0x00]) => {
                 sc.add(i, None, "XZ compressed data", String::new());
                 sc.packed(Packing::Xz, i);

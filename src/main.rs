@@ -24,6 +24,7 @@ mod mcp;
 mod notebook;
 mod notes;
 mod ops;
+mod partitions;
 mod pixels;
 mod platform;
 mod sfdp;

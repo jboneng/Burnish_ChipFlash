@@ -185,6 +185,8 @@ enum MapAction {
     Note(usize),
     Rows(usize),
     Files(usize),
+    /// Save a partition: which list, and which row of it.
+    SavePartition(usize, usize),
 }
 
 /// Bytes waiting for the user to choose where to save them.
@@ -2562,6 +2564,39 @@ impl App {
             }
         }
 
+        // ---- the partitions the firmware describes, as a band under the strip
+        if let Some(table) = map.partitions.first() {
+            let (band, band_resp) = ui.allocate_exact_size(Vec2::new(width, 16.0), egui::Sense::click());
+            let inside: Vec<(usize, &crate::partitions::Partition, egui::Rect)> = table
+                .parts
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.offset < map.len as u64)
+                .map(|(i, p)| {
+                    let end = p.len.map_or(map.len as u64, |n| (p.offset + n).min(map.len as u64));
+                    (i, p, egui::Rect::from_min_max(egui::pos2(x_of(p.offset as usize), band.top()), egui::pos2(x_of(end as usize), band.bottom())))
+                })
+                .collect();
+            let p = ui.painter();
+            for (i, part, r) in &inside {
+                let fill = if i % 2 == 0 { ACCENT.gamma_multiply(0.32) } else { ACCENT.gamma_multiply(0.16) };
+                p.rect_filled(r.shrink2(Vec2::new(0.5, 0.0)), 2.0, fill);
+                if r.width() > 14.0 {
+                    p.with_clip_rect(r.shrink2(Vec2::new(3.0, 0.0))).text(egui::pos2(r.left() + 3.0, r.center().y), egui::Align2::LEFT_CENTER, &part.name, egui::FontId::proportional(10.5), text);
+                }
+            }
+            if let Some((_, part, _)) = band_resp.hover_pos().and_then(|pos| inside.iter().find(|(_, _, r)| r.x_range().contains(pos.x))) {
+                if band_resp.clicked() {
+                    action = Some(MapAction::Jump(part.offset as usize));
+                }
+                band_resp.on_hover_ui_at_pointer(|ui| {
+                    ui.label(RichText::new(&part.name).strong());
+                    ui.label(RichText::new(format!("{:0digits$X}, {}", part.offset, part.len.map_or("the rest of the chip".to_string(), chipdb::human_size_approx))).monospace());
+                    ui.weak("Click to show its start in Memory.");
+                });
+            }
+        }
+
         // ---- legend and shares
         ui.add_space(4.0);
         let shares = map.shares();
@@ -2608,6 +2643,48 @@ impl App {
             }
             ui.label(RichText::new(summary).small().color(weak));
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                for (t, table) in map.partitions.iter().enumerate() {
+                    let chip = if table.device.is_empty() { String::new() } else { format!(", for \"{}\"", table.device) };
+                    let title = format!("{} partitions, as described by {}{chip}", table.parts.len(), table.source);
+                    egui::CollapsingHeader::new(RichText::new(title).small().strong()).id_salt(("fwmap_partitions", t)).default_open(t == 0).show(ui, |ui| {
+                        egui::Grid::new(("fwmap_partition_rows", t)).num_columns(5).striped(true).spacing([18.0, 5.0]).show(ui, |ui| {
+                            for (i, part) in table.parts.iter().enumerate() {
+                                let here = part.offset < map.len as u64;
+                                let end = part.len.map_or(map.len as u64, |n| part.offset + n);
+                                if here {
+                                    if ui.link(RichText::new(format!("{:0digits$X}", part.offset)).monospace()).on_hover_text("Show in Memory").clicked() {
+                                        action = Some(MapAction::Jump(part.offset as usize));
+                                    }
+                                } else {
+                                    ui.label(RichText::new(format!("{:0digits$X}", part.offset)).monospace().color(weak));
+                                }
+                                ui.label(part.len.map_or("the rest".to_string(), chipdb::human_size_approx));
+                                ui.label(&part.name);
+                                if ui.add_enabled(here, egui::Button::new("Save...").small()).on_hover_text("Save this partition's bytes to a file.").clicked() {
+                                    action = Some(MapAction::SavePartition(t, i));
+                                }
+                                let mut notes: Vec<&str> = Vec::new();
+                                if !part.note.is_empty() {
+                                    notes.push(&part.note);
+                                }
+                                if part.read_only {
+                                    notes.push("marked read-only");
+                                }
+                                if !here {
+                                    notes.push("begins past the end of this buffer");
+                                } else if end > map.len as u64 {
+                                    notes.push("runs past the end of this buffer");
+                                }
+                                ui.label(RichText::new(notes.join("; ")).color(weak));
+                                ui.end_row();
+                            }
+                        });
+                    });
+                }
+                if !map.partitions.is_empty() {
+                    ui.weak("The offsets count from the start of the chip, so they fit a dump of the whole chip.");
+                    ui.add_space(4.0);
+                }
                 egui::Grid::new("fwmap_regions").num_columns(5).striped(true).spacing([18.0, 5.0]).show(ui, |ui| {
                     // The buttons come before the details, so long details cannot push them out of view.
                     for h in ["Offset", "Size", "Type", "", "Details"] {
@@ -2676,7 +2753,12 @@ impl App {
                                 }
                             });
                         });
-                        ui.add(egui::Label::new(&r.detail).extend()).on_hover_text(&r.detail);
+                        let detail = match map.partition_at(r.offset) {
+                            Some(part) if r.detail.is_empty() => format!("in \"{}\"", part.name),
+                            Some(part) => format!("{}; in \"{}\"", r.detail, part.name),
+                            None => r.detail.clone(),
+                        };
+                        ui.add(egui::Label::new(&detail).extend()).on_hover_text(&detail);
                         ui.end_row();
                     }
                 });
@@ -2710,6 +2792,14 @@ impl App {
             }
             Some(MapAction::Rows(index)) => self.dialogs.table = self.fwmap.as_ref().and_then(|s| s.map.regions.get(index)).map(|r| r.offset),
             Some(MapAction::Files(index)) => self.open_archive(index),
+            Some(MapAction::SavePartition(t, i)) => {
+                if let Some(part) = self.fwmap.as_ref().and_then(|s| s.map.partitions.get(t)).and_then(|table| table.parts.get(i)).cloned() {
+                    let start = (part.offset as usize).min(self.buffer.len());
+                    let end = part.len.map_or(self.buffer.len(), |n| (part.offset + n).min(self.buffer.len() as u64) as usize);
+                    let name: String = part.name.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' }).collect();
+                    self.save_bytes(self.buffer[start..end].to_vec(), format!("{name}.bin"), format!("the partition \"{}\" ({start:06X}-{:06X})", part.name, end.saturating_sub(1)));
+                }
+            }
             None => {}
         }
     }

@@ -98,6 +98,21 @@ found in firmware; the full list is in
 [docs/supported-formats.md](docs/supported-formats.md). After editing the buffer by hand, press
 **Rescan**.
 
+**Partitions.** Firmware usually says how it divides the chip: which part is
+the boot loader, the kernel, the file system, the settings. Where the dump
+holds such a description, the partitions are drawn as a named band under the
+strip and listed above the items, each with a **Save** button, and every item
+says which partition it lies in. Three descriptions are read:
+
+- the `mtdparts=` setting of a boot loader or kernel command line;
+- the partition list of a device tree, also when the tree sits inside a
+  packed kernel;
+- the partition table of an ESP32 module.
+
+The offsets count from the start of the chip, so they fit a dump of the whole
+chip, not a firmware update file. Devices that keep their layout in program
+code, as many do, show no partitions.
+
 **Unidentified data.** Whatever the scan does not recognise is still listed,
 in grey, so the list covers the whole buffer:
 

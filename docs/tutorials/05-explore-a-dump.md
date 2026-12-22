@@ -42,6 +42,13 @@ shape of the data:
 Treat the grey rows as a starting point. Their edges can be off, and some
 real tables are missed.
 
+**Partitions.** If the firmware describes how it divides the chip, a band
+under the strip names the partitions (boot loader, kernel, file system,
+settings and so on), a table above the list gives their offsets and sizes,
+and each row says which partition it lies in. This only lines up for a dump
+of the whole chip. Many devices keep the layout in program code, and then no
+partitions are shown.
+
 ## Step 3: Take items out
 
 - **Save...** on a row writes that item to its own file.

@@ -375,7 +375,28 @@ impl Session {
         if total == 0 {
             return Ok("Nothing was recognised and no sections could be told apart. Try find_strings and read_bytes.".into());
         }
-        let mut out = format!("{total} items; showing {} from index {start}. Columns: offset (hex), size in bytes, type, details.\n", total.saturating_sub(start).min(limit));
+        let mut out = String::new();
+        if start == 0 {
+            for table in &map.partitions {
+                let chip = if table.device.is_empty() { String::new() } else { format!(", for \"{}\"", table.device) };
+                out += &format!("{} partitions, as described by {}{chip}. Offsets count from the start of the chip. Columns: offset (hex), size in bytes, name, notes.\n", table.parts.len(), table.source);
+                for part in &table.parts {
+                    let mut notes: Vec<&str> = Vec::new();
+                    if !part.note.is_empty() {
+                        notes.push(&part.note);
+                    }
+                    if part.read_only {
+                        notes.push("marked read-only");
+                    }
+                    if part.offset >= map.len as u64 {
+                        notes.push("begins past the end of this buffer");
+                    }
+                    out += &format!("{:0digits$X}\t{}\t{}\t{}\n", part.offset, part.len.map_or("rest".to_string(), |n| n.to_string()), part.name, notes.join("; "));
+                }
+                out += "\n";
+            }
+        }
+        out += &format!("{total} items; showing {} from index {start}. Columns: offset (hex), size in bytes, type, details.\n", total.saturating_sub(start).min(limit));
         for r in map.regions.iter().skip(start).take(limit) {
             let size = r.len.map(|n| n.to_string()).unwrap_or_else(|| "?".into());
             let mut marks = String::new();
@@ -384,6 +405,9 @@ impl Session {
             }
             if let Some((packing, _)) = r.unpack {
                 marks += &format!(" [can unpack: {}]", packing.label());
+            }
+            if let Some(part) = map.partition_at(r.offset) {
+                marks += &format!(" [in partition \"{}\"]", part.name);
             }
             out += &format!("{:0digits$X}\t{size}\t{}\t{}{marks}\n", r.offset, r.kind, r.detail);
         }

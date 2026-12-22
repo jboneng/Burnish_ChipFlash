@@ -16,7 +16,7 @@ The "Size known" column says how much is saved:
 |---|---|---|---|
 | gzip | no | yes | Checked against its stored CRC-32 and length |
 | zlib | yes | yes | Listed only when it unpacks completely and its Adler-32 checksum matches |
-| LZMA (single stream with 13-byte header) | no | yes | Carries no checksum, so damage may go unnoticed |
+| LZMA (single stream with 13-byte header) | no | yes | Found when it starts with the byte 5D or 6D, the two settings in common use. Carries no checksum, so damage may go unnoticed |
 | XZ | no | yes | Checked against its CRC-32 when it has one. The code filters for x86, PowerPC, ARM, ARM Thumb and SPARC and the delta filter are undone; those for Itanium, ARM64 and RISC-V are not supported |
 | bzip2 | no | no | |
 | Zstandard | no | no | |
@@ -73,6 +73,25 @@ part of standard JFFS2 and no real image was at hand.
 In JFFS2, deleted files stay deleted, a renamed file is listed under its new
 name, and records that fail their checksum (as a power cut leaves behind) are
 left out and counted.
+
+## Partition descriptions
+
+Where the firmware says how it divides the chip, the Map tab shows the
+partitions by name. These descriptions are read:
+
+| Source | Notes |
+|---|---|
+| `mtdparts=` setting | From a boot loader's settings or a kernel command line. Sizes in decimal or hex with `k`, `m` or `g`, `@offset`, `ro`, and `-` for the rest of the chip |
+| Device tree | Nodes with a `label` and a `reg` under a `fixed-partitions` node, a node named `partitions`, or named `partition@...` |
+| ESP32 partition table | Shows what each partition is for |
+
+The first six gzip, LZMA or XZ items and U-Boot image payloads are unpacked
+(up to 64 MB each) to look for the first two inside, because a kernel often
+carries its device tree in its packed image.
+
+The device tree and ESP32 readers have been checked against one real firmware
+image each. The `mtdparts=` reader has only been checked against made-up
+text.
 
 ## PC firmware
 

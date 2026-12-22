@@ -37,11 +37,16 @@ pub struct Unpacked {
 }
 
 pub fn unpack(packing: Packing, data: &[u8]) -> Result<Unpacked, String> {
+    unpack_limited(packing, data, MAX_OUTPUT)
+}
+
+/// As `unpack`, giving up when the result would be larger than `max_out` bytes.
+pub fn unpack_limited(packing: Packing, data: &[u8], max_out: usize) -> Result<Unpacked, String> {
     match packing {
-        Packing::Gzip => gunzip(data, MAX_OUTPUT),
-        Packing::Zlib => unzlib(data, MAX_OUTPUT),
-        Packing::Lzma => lzma_alone(data, MAX_OUTPUT),
-        Packing::Xz => unxz(data, MAX_OUTPUT),
+        Packing::Gzip => gunzip(data, max_out),
+        Packing::Zlib => unzlib(data, max_out),
+        Packing::Lzma => lzma_alone(data, max_out),
+        Packing::Xz => unxz(data, max_out),
     }
 }
 
